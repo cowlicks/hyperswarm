@@ -587,10 +587,11 @@ impl Stream for ConnectionStream {
                     return Poll::Ready(None);
                 }
                 Poll::Pending => {
+                    let inner = self.inner.read().unwrap();
                     debug!(
                         "[swarm] ConnectionStream pending (no connection yet), queue_len={}, pending_conns={}",
-                        self.inner.read().unwrap().queue.len(),
-                        self.inner.read().unwrap().pending_connections.len()
+                        inner.queue.len(),
+                        inner.pending_connections.len()
                     );
                 }
             }
