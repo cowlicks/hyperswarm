@@ -20,6 +20,7 @@ use crate::{
     constants::DEFAULT_COMMIT_CHANNEL_SIZE,
     io::InResponse,
     kbucket::K_VALUE,
+    message::RequestMsgData,
 };
 
 mod closest;
@@ -327,16 +328,28 @@ impl Query {
         self.id
     }
 
-    // TODO unused
-    pub(crate) fn _on_timeout(&mut self, peer: &Peer) {
-        self.stats.failure += 1;
-        for (p, state) in self.inner.peers_mut() {
-            if p.addr == peer.addr {
-                *state = PeerState::Failed;
-                break;
+    /// A request this query sent went unanswered.
+    pub(crate) fn on_timeout(&mut self, request: &RequestMsgData) {
+        use crate::Progress as P;
+        use Commit as C;
+
+        match &mut self.commit {
+            // JS counts a commit request that timed out as settled, so the commit can finish.
+            C::Auto(prog @ (P::AwaitingReplies(_) | P::Sending(_)))
+            | C::Custom(prog @ (P::AwaitingReplies(_) | P::Sending(_))) => {
+                prog.recieved_tid(request.tid);
+            }
+            _ => {
+                self.stats.failure += 1;
+                for (p, state) in self.inner.peers_mut() {
+                    if p.addr == request.to.addr {
+                        *state = PeerState::Failed;
+                        break;
+                    }
+                }
+                self.peer_iter.on_failure(&request.to);
             }
         }
-        self.peer_iter.on_failure(peer);
     }
 
     /// Received a response to a requested driven by this query.

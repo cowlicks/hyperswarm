@@ -1173,10 +1173,9 @@ impl RpcInner {
             IoHandlerEvent::InMessageErr { .. } => {}
             IoHandlerEvent::InSocketErr { .. } => {}
             IoHandlerEvent::InResponseBadRequestId { message, peer } => {
-                warn!(msg =? message, peer =? peer, "Bad Response ID");
-                // received a response that did not match any issued requests
-                //self.remove_node(&peer);
-                todo!()
+                // Most often a late reply to a request that has already timed out. JS
+                // ignores these too.
+                debug!(tid = message.tid, peer =? peer, "reply matches no in-flight request");
             }
             IoHandlerEvent::OutRequest { .. } => {
                 // sent a request
@@ -1184,8 +1183,8 @@ impl RpcInner {
             IoHandlerEvent::InResponse(resp) => {
                 self.on_response(resp);
             }
-            IoHandlerEvent::RequestTimeout { .. } => {
-                todo!()
+            IoHandlerEvent::RequestTimeout { message, query_id } => {
+                self.on_request_timeout(&message, query_id);
             }
             IoHandlerEvent::ChanneledResponse(tid) => {
                 trace!(tid = tid, "Passed io response through channel")
@@ -1251,6 +1250,15 @@ impl RpcInner {
                 }
             },
         }
+    }
+
+    /// A request went unanswered. Like JS `_ontimeout`, the node it went to leaves the
+    /// routing table: it is most likely gone, and we would otherwise keep handing it out.
+    fn on_request_timeout(&mut self, request: &RequestMsgData, query_id: Option<QueryId>) {
+        if let Some(query) = query_id.and_then(|id| self.queries.get(&id)) {
+            query.write().unwrap().on_timeout(request);
+        }
+        self.remove_peer(&IdBytes::from(cenc::calculate_peer_id(&request.to)));
     }
 
     /// Handle an incoming request.

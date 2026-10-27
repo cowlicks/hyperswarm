@@ -15,8 +15,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::oneshot::{self, Receiver, Sender};
-use tracing::{error, trace};
-use wasm_timer::Instant;
+use tracing::{debug, error, trace};
+use wasm_timer::{Delay, Instant};
 
 use super::{
     Command, Peer, QueryAndTid,
@@ -29,6 +29,12 @@ use super::{
 };
 
 const ROTATE_INTERVAL: u64 = 300_000;
+
+/// How long to wait for a reply before resending a request. Same as JS.
+const REQUEST_RESEND_INTERVAL: Duration = Duration::from_secs(1);
+/// How many times a request is sent before it times out. JS calls this `retries`, but it
+/// counts the first send too.
+const MAX_REQUEST_SENDS: u32 = 3;
 
 pub type Tid = u16;
 
@@ -178,6 +184,8 @@ impl OutRequestBuilder {
 pub enum OutMessage {
     Request((Option<QueryId>, RequestMsgData, Option<Sender<()>>)),
     Reply((Option<Sender<()>>, ReplyMsgData)),
+    /// Send the in-flight request with this tid again, unless it was answered meanwhile.
+    Resend(Tid),
 }
 
 impl OutMessage {
@@ -191,6 +199,7 @@ impl OutMessage {
                 let dest = SocketAddr::from(&msg.to);
                 (MsgData::Reply(msg), dest, tx)
             }
+            OutMessage::Resend(_) => unreachable!("resolved into a Request before sending"),
         }
     }
 }
@@ -199,9 +208,9 @@ impl OutMessage {
 struct InflightRequest {
     /// The message send
     message: RequestMsgData,
-    /// Timestamp when the request was sent
-    #[expect(unused)] // TODO FIXME not read. Why not?
-    timestamp: Instant,
+    /// When the request was last sent, or queued to be resent
+    last_sent: Instant,
+    times_sent: u32,
     // Identifier for the query this request is used with
     query_id: Option<QueryId>,
 }
@@ -220,6 +229,9 @@ pub struct IoHandler {
     secrets: Secrets,
     tid: AtomicU16,
     stream_waker: Option<Waker>,
+    /// Wakes us at the earliest deadline in `pending_recv`.
+    request_timer: Delay,
+    request_timer_deadline: Option<Instant>,
     name: String,
 }
 
@@ -235,6 +247,8 @@ impl IoHandler {
             secrets: config.secrets,
             tid: AtomicU16::new(rand::thread_rng().r#gen()),
             stream_waker: Default::default(),
+            request_timer: Delay::new(REQUEST_RESEND_INTERVAL),
+            request_timer_deadline: None,
             name: random_name(),
         }
     }
@@ -485,17 +499,34 @@ impl IoHandler {
             self.pending_flush = Some(msg);
             return None;
         }
+        let (msg, is_resend) = match msg {
+            OutMessage::Resend(tid) => match self.pending_recv.get(&tid) {
+                Some(req) => (
+                    OutMessage::Request((req.query_id, req.message.clone(), None)),
+                    true,
+                ),
+                // Answered while the resend was queued.
+                None => {
+                    cx.waker().wake_by_ref();
+                    return None;
+                }
+            },
+            msg => (msg, false),
+        };
         let out = match &msg {
             OutMessage::Request((query_id, message, _tx)) => {
                 let tid = message.tid;
-                self.pending_recv.insert(
-                    message.tid,
-                    InflightRequest {
-                        message: message.clone(),
-                        timestamp: Instant::now(),
-                        query_id: *query_id,
-                    },
-                );
+                if !is_resend {
+                    self.pending_recv.insert(
+                        message.tid,
+                        InflightRequest {
+                            message: message.clone(),
+                            last_sent: Instant::now(),
+                            times_sent: 1,
+                            query_id: *query_id,
+                        },
+                    );
+                }
                 IoHandlerEvent::OutRequest { tid }
             }
             OutMessage::Reply((_tx, message)) => {
@@ -505,6 +536,7 @@ impl IoHandler {
                     peer,
                 }
             }
+            OutMessage::Resend(_) => unreachable!("resolved above"),
         };
 
         let (msg, socket, tx) = msg.into_sendable();
@@ -529,6 +561,54 @@ impl IoHandler {
         Some(out)
     }
 
+    /// Resend requests whose reply is overdue, and time out the first one that has been
+    /// sent [`MAX_REQUEST_SENDS`] times. Arms `request_timer` for the next deadline.
+    fn poll_request_timeouts(&mut self, cx: &mut Context<'_>) -> Option<IoHandlerEvent> {
+        let now = Instant::now();
+        let mut next_deadline: Option<Instant> = None;
+        let mut timed_out = None;
+        for (tid, req) in self.pending_recv.iter_mut() {
+            let deadline = req.last_sent + REQUEST_RESEND_INTERVAL;
+            if now < deadline {
+                next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
+                continue;
+            }
+            if req.times_sent >= MAX_REQUEST_SENDS {
+                timed_out = Some(*tid);
+                break;
+            }
+            req.times_sent += 1;
+            req.last_sent = now;
+            self.pending_send.push_back(OutMessage::Resend(*tid));
+            let deadline = now + REQUEST_RESEND_INTERVAL;
+            next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
+        }
+
+        if let Some(tid) = timed_out {
+            let req = self.pending_recv.remove(&tid).expect("found above");
+            debug!(name = self.name(), tid, to =? req.message.to.addr, "request timed out");
+            // More may be due; the caller polls again after an event.
+            return Some(IoHandlerEvent::RequestTimeout {
+                message: req.message,
+                query_id: req.query_id,
+            });
+        }
+
+        if next_deadline != self.request_timer_deadline {
+            if let Some(deadline) = next_deadline {
+                self.request_timer.reset_at(deadline);
+            }
+            self.request_timer_deadline = next_deadline;
+        }
+        if self.request_timer_deadline.is_some()
+            && Pin::new(&mut self.request_timer).poll(cx).is_ready()
+        {
+            self.request_timer_deadline = None;
+            cx.waker().wake_by_ref();
+        }
+        None
+    }
+
     fn maybe_wake(&mut self) {
         if let Some(w) = self.stream_waker.take() {
             w.wake()
@@ -550,6 +630,10 @@ impl Stream for IoHandler {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let pin = self.get_mut();
         _ = pin.stream_waker.insert(cx.waker().clone());
+
+        if let Some(out) = pin.poll_request_timeouts(cx) {
+            return Poll::Ready(Some(out));
+        }
 
         if let Some(out) = pin.poll_send(cx) {
             return Poll::Ready(Some(out));
@@ -591,12 +675,10 @@ pub enum IoHandlerEvent {
     InRequest { message: RequestMsgData, peer: Peer },
     /// Error while sending a message
     OutSocketErr { err: crate::Error },
-    /// A request did not recieve a response within the given timeout
+    /// A request was sent [`MAX_REQUEST_SENDS`] times without a reply
     RequestTimeout {
-        message: MsgData,
-        peer: Peer,
-        sent: Instant,
-        query_id: QueryId,
+        message: RequestMsgData,
+        query_id: Option<QueryId>,
     },
     /// Error while decoding a message from socket
     /// TODO unused
