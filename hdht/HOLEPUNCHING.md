@@ -1,0 +1,205 @@
+# Holepunching: plan and progress
+
+Living record. Update it as slices land.
+
+## Goal
+
+Replace `values::PEER_HOLEPUNCH => todo!()` (`src/adht.rs:369`) with a working UDP
+holepuncher, so two peers that are both behind NATs can reach each other directly instead of
+failing or relaying forever.
+
+Port of `js/hyperdht/lib/holepuncher.js`, `lib/nat.js`, `lib/router.js`'s `onpeerholepunch`,
+and the punch-related parts of `lib/connect.js` and `lib/server.js`.
+
+## Why it is hard to test, and what we did about it
+
+The behaviour under test lives in someone else's router. `tapnat` (`../../tapnat`) moves the
+router into the test process: a topology of hosts, NATs and public nodes, driven
+deterministically. It is built and already carries real `UdxSocket`s over real simulated
+NATs. That is the foundation the test plan below rests on.
+
+## The one fact everything turns on
+
+A NAT either hands out the same external port whoever it is talking to, or a fresh port per
+destination. If it is the same port, a third party's report of that port is worth aiming at.
+If it is a fresh port per destination, the port a third party saw is the one allocated *for
+that third party*, and nobody else will ever see it.
+
+Each peer classifies itself, tells the other, and the pair looks up a strategy. From
+`holepuncher.js:188`, with `Open` coerced to `Consistent` (`:333`):
+
+| local | remote | strategy | needs |
+|---|---|---|---|
+| Consistent | Consistent | `_consistentProbe`: both aim at the reported address | one socket |
+| Consistent | Random | `_randomProbes`: fire at random ports, ~1750 tries at 20ms | one socket |
+| Random | Consistent | `_openBirthdaySockets`: 256 sockets to spread the mappings | socket pool |
+| Random | Random | refuse; relay instead | nothing |
+
+Rows 2 and 3 are the same strategy from its two ends, running simultaneously in one
+connection. Row 4 is a real limit, not a gap to fill later: neither side knows where to aim
+and neither can make itself aimable, so hyperdht does not try.
+
+## Done
+
+- [x] **`udx` prerequisites** (branch `per-datagram-ttl` in `../../async-udx`). Per-datagram
+  TTL with `UdxSocket::send_with_ttl`, because punchers send the first rounds at a low TTL
+  (hyperdht uses 5) so they cross the local NAT, creating the mapping that is the whole
+  point, but expire before reaching the peer. Delivering them would look like a port scan and
+  get the source blocked. Plus `udx::Transport` / `UdxSocket::with_transport`, the seam that
+  lets a test substitute a simulated network for the kernel socket.
+- [x] **`tapnat`**. NAT model on the RFC 4787 axes with full-cone / port-restricted-cone /
+  symmetric as presets, a simulated network, observable drops with reasons, and a seeded
+  `ChaCha8Rng` so a failed punch replays. See `../../tapnat/PLAN.md`.
+- [x] **Slice A: the classifier** (`src/nat.rs`). `Nat::add` / `update` / `freeze` /
+  `is_settled` and the `Firewall` enum. Ports the classification half of `nat.js`; the
+  `autoSample` half that chooses which nodes to ping is deliberately left out, because it is
+  I/O and has to obey the structured-concurrency rule. 12 unit tests.
+- [x] **Slice B: `HolepunchPayload`** (`src/cenc.rs`). The encrypted negotiation that rides
+  inside `Holepunch.payload`. Pinned to golden bytes from the real JS encoder.
+
+## Remaining
+
+### Slice C: the relay path
+
+Replace the `todo!()` at `src/adht.rs:369`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
+has three cases and a node plays a different role in each:
+
+- `FromClient`, as **relay**: forward to `peerAddress` or the routed relay, as `FromRelay`.
+- `FromRelay`, as **server**: decrypt, consult the puncher, answer as `FromServer`. Needs
+  slices D and E, so this slice returns a clean error instead.
+- `FromServer`, as **relay**: reply to `peerAddress` as `Reply`.
+
+The two relay-role cases are pure routing with no decryption and no per-connection state, and
+they are near-clones of the existing `on_peer_handshake_as_relay` (`src/adht.rs:536`).
+
+Needs: `Holepunch`'s fields opened up, since they are private with no builder, the way
+`PeerHandshakePayload` already is.
+
+Also closes a robustness hole worth having on its own: today any peer can take a node's
+process down by sending one holepunch message. Tracked separately in `../../TODO.md`
+alongside the neighbouring `x => todo!("{x}")` catch-all.
+
+### Slice D: the secure payload
+
+`SecurePayload` (`js/hyperdht/lib/secure-payload.js`), which is what makes the negotiation
+readable by the two peers and not by the relays carrying it.
+
+- `crypto_secretbox_easy` over the encoded `HolepunchPayload`, laid out as
+  `[nonce:24][ciphertext][mac:16]`.
+- Keyed by `holepunchSecret = generichash(input: NS.PEER_HOLEPUNCH, key: handshake.hash)`
+  (`lib/noise-wrap.js`'s `final()`).
+- `token(addr) = generichash(input: addr.host, key: localSecret)`, a per-peer per-host token.
+  This is `HolepunchPayload::token` / `remote_token`, and it is how a peer proves it really
+  saw traffic from a given host rather than being told about it.
+
+De-risked: `Connection::handshake_hash()` already exists
+(`src/next_router/connection.rs:225`) and `namespace::PEER_HOLEPUNCH` is already defined
+(`src/crypto.rs:147`), so the secret is derivable today. The one gap is that `crypto.rs` has
+`generic_hash` and `generic_hash_batch` but no *keyed* variant, which both derivations need.
+
+### Slice E: the puncher, case Consistent + Consistent
+
+The first strategy that actually punches, and the cheapest: one socket, no pool, no birthday
+logic. `_consistentProbe` (`holepuncher.js:215`) is a loop that sends at each candidate
+address, retrying unverified ones every fourth tick, up to 10 tries a second apart.
+
+**The structural constraint.** JS runs these as detached background loops, commented "never
+throws so it is safe to run in the background". This project forbids that
+(`../CLAUDE.md`: no `tokio::spawn`; suspend by not polling). So the puncher has to be a
+poll-driven state machine hung off the DHT's existing `poll_next`, with time as a deadline it
+is asked about rather than a `sleep` it awaits. This is the single biggest design difference
+from the JS source and it wants deciding before any of the four cases is written, because all
+four sit inside it.
+
+Also needs the classifier wired to real sampling, which is the `autoSample` half slice A left
+out, and `NoisePayload.firewall` to stop being hardcoded `Firewall::Open` at `src/adht.rs:669`
+and `:930` and `src/next_router.rs:115`.
+
+### Slice F: the socket pool, then cases Consistent + Random both ways
+
+`socket-pool.js`. 256 sockets is `sqrt(65536)`, the birthday square root. The probe budget is
+what buys the reliability: `randomPort()` draws from 64536 candidates, so 1750 probes at 20ms
+gives about 99.9%, with a median first hit around 3.5 seconds.
+
+### Slice G: case Random + Random
+
+Refuse, and relay instead. Mostly about making the refusal explicit and observable rather
+than an accidental timeout.
+
+## Testing
+
+Four levels, cheapest first. The first three are all deterministic and offline.
+
+### 1. Unit, on pure state machines
+
+Everything with no I/O in it: the classifier (done, 12 tests), the strategy table, the round
+sequencing, the puncher's deadline arithmetic. The reason slice A carved I/O out of `nat.js`
+was to make this possible, and the same carve should apply to the puncher.
+
+### 2. Wire format, against golden bytes from the real JS encoder
+
+The technique slice B established: generate expected bytes with `node -e` against
+`../test_utils/js/hyperdht`, and pin the Rust encoder to them. A Rust-only round trip passes
+just as happily when encode and decode are wrong in the same way, so this is worth the
+awkwardness. Still to do for the `Holepunch` envelope. Verify each new golden test is
+non-vacuous by flipping a byte.
+
+### 3. Behaviour, on `tapnat`
+
+The core of the plan, and one test per row of the strategy table:
+
+| case | assertion | control |
+|---|---|---|
+| Consistent + Consistent | a path opens that was blocked moments earlier | already exists as `tapnat/tests/topology.rs`'s `mutual_punching_opens_a_path_that_was_previously_blocked` |
+| Consistent + Random | the random-port probing finds the mapping | assert it fails with the probe loop disabled |
+| Random + Consistent | the 256 sockets get hit | assert the specific socket that was hit had a mapping |
+| Random + Random | no punch is attempted at all | assert the refusal, not merely a timeout |
+
+Negative controls matter more than the happy paths here, because a punch test that passes for
+the wrong reason is the default failure mode. `tapnat`'s `Network::dropped()` gives a
+`DropReason` per discarded datagram, so a test can assert *why* something did not arrive:
+`TtlExpired` for a low-TTL punch that correctly died in transit, `Nat(Filtered)` for one the
+peer's NAT correctly rejected.
+
+Gaps to fill in `tapnat` first:
+- A mixed topology helper. `topology()` currently gives both peers the same `NatConfig`, and
+  rows 2 and 3 need one of each.
+- Nothing yet asserts *which* of 256 sockets received a datagram, which row 3 needs.
+
+### 4. Interop, against a real JS node
+
+The acid test, using the existing `rusty_nodejs_repl` harness (`../test_utils`, pattern in
+`hdht/tests/adht.rs`). A Rust node punching to a JS node and back. This is what catches a
+faithful-looking port that disagrees with the real implementation on timing or on a flag.
+
+Cannot run behind simulated NATs, since the JS side uses real sockets, so it verifies the
+protocol exchange rather than the traversal. Both halves are needed: level 3 proves the
+traversal works, level 4 proves we are speaking the same protocol while doing it.
+
+### The timing problem
+
+The puncher is full of real durations: 1s between consistent probes, 20ms between random
+ones, 35s budgets, and hyperdht's ~20s random punch interval. Tests that wait these out are
+useless.
+
+Virtual time via `tokio::time` auto-advance is the obvious answer and is **blocked**:
+`rpc/src/stream.rs:83` busy-loops, calling `cx.waker().wake_by_ref()` on `Pending` rather
+than parking, with its own `TODO RMME this is a sad busy loop`. Auto-advance only fires when
+the runtime goes idle, so nothing advances while that loop runs. Tracked in `../../TODO.md`.
+
+**Do not wait for it.** Make every interval and budget injectable, defaulting to the JS
+values. Then most tests shrink them to milliseconds and run in real time, and the intervals
+being configurable is independently worth having. Reserve virtual time for the cases where
+the real duration is the thing under test.
+
+## Risks
+
+- **Structured concurrency versus a source written around background loops.** Slice E's
+  constraint, restated here because it is the one that could force a redesign if discovered
+  late rather than decided early.
+- **Interop drift.** The JS is a moving target and this tree tracks a snapshot. Golden-byte
+  tests pin the formats; nothing pins the timing behaviour except level 4.
+- **`[patch.crates-io]`.** `../Cargo.toml` points `udx` at the local checkout because
+  `Transport` is unreleased, and `tapnat` depends on `udx` by path for the same reason. Both
+  come out once `udx` is released. Until then a checkout without `../../async-udx` alongside
+  it will not build.
