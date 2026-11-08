@@ -468,11 +468,15 @@ impl Rpc {
         // Create a future that polls RpcDht for events and waits for the response
         RpcDhtRequestFuture::new(self.inner.clone(), tid, rx)
     }
-    pub fn request2(
+    /// Forward `request` to `to` with a new `value`, as JS dht-rpc's `req.relay` does. Sent once
+    /// and never resent. See [`IoHandler::relay`](io::IoHandler::relay).
+    pub fn relay(
         &self,
-        o: OutRequestBuilder,
-    ) -> crate::Result<tokio::sync::oneshot::Receiver<()>> {
-        self.inner.lock().unwrap().io.request2(o)
+        request: &RequestMsgData,
+        value: Vec<u8>,
+        to: &Peer,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        self.inner.lock().unwrap().io.relay(request, value, to)
     }
     /// Reply to a request.
     ///

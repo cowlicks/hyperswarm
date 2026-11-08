@@ -144,18 +144,6 @@ macro_rules! setter {
     };
 }
 impl OutRequestBuilder {
-    pub fn from_request(req: RequestMsgData) -> Self {
-        Self {
-            peer: req.to.clone(),
-            command: req.command,
-            tid: Some(req.tid),
-            id: req.id,
-            query_id: None,
-            token: req.token,
-            target: req.target.map(IdBytes::from),
-            value: req.value,
-        }
-    }
     pub fn new(peer: Peer, command: Command) -> Self {
         Self {
             peer,
@@ -184,6 +172,9 @@ impl OutRequestBuilder {
 pub enum OutMessage {
     Request((Option<QueryId>, RequestMsgData, Option<Sender<()>>)),
     Reply((Option<Sender<()>>, ReplyMsgData)),
+    /// A request forwarded on someone else's behalf. Sent once and never tracked, because its
+    /// reply goes to whoever sent the original. See [`IoHandler::relay`].
+    Relay((RequestMsgData, Option<Sender<()>>)),
     /// Send the in-flight request with this tid again, unless it was answered meanwhile.
     Resend(Tid),
 }
@@ -198,6 +189,10 @@ impl OutMessage {
             OutMessage::Reply((tx, msg)) => {
                 let dest = SocketAddr::from(&msg.to);
                 (MsgData::Reply(msg), dest, tx)
+            }
+            OutMessage::Relay((msg, tx)) => {
+                let dest = SocketAddr::from(&msg.to);
+                (MsgData::Request(msg), dest, tx)
             }
             OutMessage::Resend(_) => unreachable!("resolved into a Request before sending"),
         }
@@ -384,6 +379,27 @@ impl IoHandler {
         Ok(())
     }
 
+    /// Forward `request` to `to` with a new `value`, as JS dht-rpc's `req.relay` does. It keeps
+    /// the request's tid, command and target, so the eventual reply matches the original sender's
+    /// request. It is sent once and not tracked: nothing here waits for a reply to it, so it is
+    /// never resent or timed out. The receiver fires once it has been sent.
+    pub fn relay(&mut self, request: &RequestMsgData, value: Vec<u8>, to: &Peer) -> Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let forwarded = RequestMsgData {
+            tid: request.tid,
+            to: to.clone(),
+            command: request.command,
+            id: (!self.ephemeral).then(|| self.id().0),
+            token: None,
+            target: request.target,
+            value: Some(value),
+        };
+        self.pending_send
+            .push_back(OutMessage::Relay((forwarded, Some(tx))));
+        self.maybe_wake();
+        rx
+    }
+
     pub fn reply(&mut self, mut msg: ReplyMsgData) {
         if msg.token.is_none() {
             msg.token = self.token(&msg.to, 1).ok();
@@ -391,37 +407,6 @@ impl IoHandler {
         self.enqueue_reply(msg, None)
     }
 
-    pub fn request2(
-        &mut self,
-        OutRequestBuilder {
-            query_id,
-            tid,
-            peer,
-            command,
-            token,
-            target,
-            value,
-            id,
-        }: OutRequestBuilder,
-    ) -> crate::Result<Receiver<()>> {
-        let (tx, rx) = oneshot::channel();
-        let id = id.or_else(|| (!self.ephemeral).then(|| self.id().0));
-        let tid = tid.unwrap_or_else(|| self.new_tid());
-        self.enqueue_request((
-            query_id,
-            RequestMsgData {
-                tid,
-                command,
-                id,
-                token,
-                target: target.map(|t| t.into()),
-                value,
-                to: peer,
-            },
-            Some(tx),
-        ));
-        Ok(rx)
-    }
 
     /// Send `closer_nodes` verbatim. Working out what belongs in it is
     /// [`crate::Rpc::respond`]'s job - the routing table lives a layer up from here.
@@ -536,6 +521,7 @@ impl IoHandler {
                     peer,
                 }
             }
+            OutMessage::Relay((message, _tx)) => IoHandlerEvent::OutRequest { tid: message.tid },
             OutMessage::Resend(_) => unreachable!("resolved above"),
         };
 
@@ -773,6 +759,47 @@ mod test {
             panic!()
         };
         assert_eq!(res, msg);
+        Ok(())
+    }
+
+    /// JS dht-rpc's `req.relay`: forwarded once with its tid, and never waited on. Tracking it
+    /// meant resending it every second, so a relayed handshake reached the server again and
+    /// opened a second connection.
+    #[tokio::test]
+    async fn a_relayed_request_is_sent_once_and_not_tracked() -> crate::Result<()> {
+        let mut relay = new_io();
+        let mut destination = new_io();
+        let from_client = RequestMsgData {
+            tid: 7,
+            to: Peer::from(&relay.local_addr()?),
+            id: Some(thirty_two_random_bytes()),
+            token: Some(thirty_two_random_bytes()),
+            command: InternalCommand::Ping.into(),
+            target: Some(thirty_two_random_bytes()),
+            value: Some(b"from the client".to_vec()),
+        };
+
+        let flushed = relay.relay(
+            &from_client,
+            b"forwarded".to_vec(),
+            &Peer::from(&destination.local_addr()?),
+        );
+        relay.next().await;
+        flushed.await.expect("relay reports when the message was sent");
+
+        let IoHandlerEvent::InRequest { message, .. } = destination.next().await.unwrap() else {
+            panic!("the destination should receive the relayed request");
+        };
+        assert_eq!(message.tid, from_client.tid);
+        assert_eq!(message.command, from_client.command);
+        assert_eq!(message.target, from_client.target);
+        assert_eq!(message.value.as_deref(), Some(&b"forwarded"[..]));
+        assert_eq!(message.token, None, "the client's token is not ours to forward");
+        assert_eq!(message.id, (!relay.is_ephemeral()).then(|| relay.id().0));
+        assert!(
+            relay.pending_recv.is_empty(),
+            "nothing waits on a relayed request, so nothing resends it"
+        );
         Ok(())
     }
 }

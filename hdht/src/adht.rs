@@ -603,10 +603,10 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             .build()?
             .to_encoded_bytes()?;
 
-        let o = OutRequestBuilder::from_request(request.clone())
-            .value(relay_payload.to_vec())
-            .peer(Peer::from(forward_to));
-        self.rpc.request2(o)?;
+        // Forwarded once, as JS does. Tracking it as our own request would resend it every
+        // second, and each resend would reach the server as a new handshake.
+        self.rpc
+            .relay(request, relay_payload.to_vec(), &Peer::from(forward_to));
         Ok(())
     }
     fn on_peer_handshake_as_relay_from_server(
@@ -804,10 +804,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             .build()?
             .to_encoded_bytes()?;
 
-        let o = OutRequestBuilder::from_request(request.clone())
-            .value(value.to_vec())
-            .peer(peer.clone());
-        let flush = self.rpc.request2(o)?;
+        let flush = self.rpc.relay(request, value.to_vec(), peer);
         self.pending_connections.push(PendingConnection {
             connection,
             tx,
