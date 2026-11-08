@@ -1,13 +1,14 @@
 use std::{
     collections::HashMap,
     future::Future,
-    net::{SocketAddr, SocketAddrV4, ToSocketAddrs},
+    net::{SocketAddr, ToSocketAddrs},
     pin::Pin,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use tokio::sync::{
@@ -23,7 +24,7 @@ use dht_rpc::{
 };
 use futures::{Stream, stream::FuturesUnordered};
 use hypercore_handshake::{Cipher, snow_keypair_from_secret_and_public};
-use tracing::{error, info, instrument, trace, warn};
+use tracing::{debug, error, info, instrument, trace, warn};
 
 use crate::{
     DEFAULT_BOOTSTRAP, Error, Keypair, Result, Server,
@@ -296,6 +297,17 @@ impl Stream for Dht {
 }
 
 /// A connection waiting for its response to be flushed before being emitted
+/// How long a handshake's reply is kept, so a resend of the same handshake gets the same reply
+/// instead of a second connection. Same as JS's `HANDSHAKE_CLEAR_WAIT`.
+const ANSWERED_HANDSHAKE_KEPT_FOR: Duration = Duration::from_secs(10);
+
+/// The reply sent to a handshake, kept for [`ANSWERED_HANDSHAKE_KEPT_FOR`].
+#[derive(Debug)]
+struct AnsweredHandshake {
+    reply_noise: Vec<u8>,
+    answered_at: Instant,
+}
+
 struct PendingConnection {
     /// Resolves when the response has been flushed
     flushed: oneshot::Receiver<()>,
@@ -317,6 +329,10 @@ pub struct DhtInner {
     peer_records: PeerRecordCache,
     /// Router for self-announcing peers (FIND_PEER queries)
     peer_router: PeerRouter,
+    /// Handshakes we answered as a server, keyed by the client's noise bytes. A client resends a
+    /// handshake whose reply it didn't get, and JS answers that from a cache (`_connects` in
+    /// `server.js`) rather than opening a second connection.
+    answered_handshakes: HashMap<Vec<u8>, AnsweredHandshake>,
 }
 
 impl DhtInner {
@@ -337,6 +353,7 @@ impl DhtInner {
             pending_connections: Default::default(),
             peer_records: PeerRecordCache::new(),
             peer_router: PeerRouter::new(),
+            answered_handshakes: Default::default(),
         })
     }
     /// Get underlying [`Rpc`]
@@ -658,6 +675,15 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         info!("Server RX PEER_HANDSHAKE mode = {:?}", php.mode);
         let tx = tx.clone();
 
+        self.answered_handshakes
+            .retain(|_, answered| answered.answered_at.elapsed() < ANSWERED_HANDSHAKE_KEPT_FOR);
+        if let Some(answered) = self.answered_handshakes.get(&php.noise) {
+            debug!(mode = ?php.mode, "PEER_HANDSHAKE resent, replying again without a new connection");
+            let reply_noise = answered.reply_noise.clone();
+            self.send_handshake_reply(request, from_peer, &php, reply_noise)?;
+            return Ok(());
+        }
+
         // Create our UDX stream
         let udx_local_id = self.id_maker.new_id();
 
@@ -689,7 +715,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         hs.queue_msg(server_np.to_vec());
 
         // Receive client's noise message
-        hs.receive_next(php.noise);
+        hs.receive_next(php.noise.clone());
 
         // Decrypt the client's payload to get their UDX info
         let Some(hypercore_handshake::CipherEvent::HandshakePayload(payload_bytes)) =
@@ -715,34 +741,71 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             .ok_or_else(|| Error::PeerHandshakeFailed("client missing udx info".into()))?
             .id as u32;
 
-        // Build and send the response
+        let destination = match php.mode {
+            HandshakeSteps::FromClient => from_peer.addr,
+            HandshakeSteps::FromRelay => php
+                .peer_address
+                .ok_or_else(|| Error::PeerHandshakeFailed("FROM_RELAY missing peer_address".into()))?
+                .into(),
+            other => {
+                return Err(Error::PeerHandshakeFailed(format!(
+                    "a server can't answer a handshake in mode {other:?}"
+                )));
+            }
+        };
+        let connection = self.new_connection(destination, hs, udx_local_id, udx_remote_id)?;
+        let flushed = self.send_handshake_reply(request, from_peer, &php, noise.clone())?;
+        // Handed to the listener once the reply has been sent.
+        self.pending_connections.push(PendingConnection {
+            flushed,
+            connection,
+            tx,
+        });
+        self.answered_handshakes.insert(
+            php.noise,
+            AnsweredHandshake {
+                reply_noise: noise,
+                answered_at: Instant::now(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Send a server's handshake reply back the way the handshake came: straight to the client,
+    /// or through the relay that forwarded it. Resolves once it has been sent.
+    fn send_handshake_reply(
+        &self,
+        request: &RequestMsgData,
+        from_peer: &Peer,
+        php: &PeerHandshakePayload,
+        reply_noise: Vec<u8>,
+    ) -> Result<oneshot::Receiver<()>> {
         match php.mode {
-            crate::cenc::HandshakeSteps::FromClient => {
-                let connection =
-                    self.new_connection(from_peer.addr, hs, udx_local_id, udx_remote_id)?;
-                self.on_peer_handshake_from_client(request, noise, from_peer, connection, tx)
-            }
-            crate::cenc::HandshakeSteps::FromServer => todo!(),
-            crate::cenc::HandshakeSteps::FromRelay => {
-                let Some(peer_address) = php.peer_address else {
-                    todo!()
-                };
-
-                let connection =
-                    self.new_connection(peer_address.into(), hs, udx_local_id, udx_remote_id)?;
-
-                self.on_peer_handshake_as_server_from_relay(
+            HandshakeSteps::FromClient => {
+                let reply = PeerHandshakePayloadBuilder::default()
+                    .mode(HandshakeSteps::Reply)
+                    .noise(reply_noise)
+                    .build()?
+                    .to_encoded_bytes()?;
+                Ok(self.rpc.respond(
                     request,
-                    from_peer,
-                    noise,
-                    php.peer_address,
-                    connection,
-                    tx,
-                )?;
-                Ok(())
+                    Some(reply.into()),
+                    Some(vec![]),
+                    &Peer::new(from_peer.addr),
+                )?)
             }
-            crate::cenc::HandshakeSteps::FromSecondRelay => todo!(),
-            crate::cenc::HandshakeSteps::Reply => todo!(),
+            HandshakeSteps::FromRelay => {
+                let reply = PeerHandshakePayloadBuilder::default()
+                    .mode(HandshakeSteps::FromServer)
+                    .peer_address(php.peer_address)
+                    .noise(reply_noise)
+                    .build()?
+                    .to_encoded_bytes()?;
+                Ok(self.rpc.relay(request, reply.to_vec(), from_peer))
+            }
+            other => Err(Error::PeerHandshakeFailed(format!(
+                "a server can't answer a handshake in mode {other:?}"
+            ))),
         }
     }
 
@@ -759,60 +822,6 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         connection.connect(destination, udx_remote_id)?;
         Ok(connection)
     }
-    fn on_peer_handshake_from_client(
-        &mut self,
-        request: &RequestMsgData,
-        noise: Vec<u8>,
-        from_peer: &Peer,
-        connection: Connection,
-        tx: mpsc::Sender<Result<Connection>>,
-    ) -> Result<()> {
-        let peer_handshake_payload = PeerHandshakePayloadBuilder::default()
-            .mode(crate::cenc::HandshakeSteps::Reply)
-            .noise(noise)
-            .build()?;
-
-        let response_flushed = self.rpc.respond(
-            request,
-            Some(peer_handshake_payload.to_encoded_bytes()?.into()),
-            Some(vec![]),
-            &Peer::new(from_peer.addr),
-        )?;
-        // Queue the connection to be sent after the response is flushed
-        self.pending_connections.push(PendingConnection {
-            flushed: response_flushed,
-            connection,
-            tx,
-        });
-
-        Ok(())
-    }
-
-    fn on_peer_handshake_as_server_from_relay(
-        &mut self,
-        request: &RequestMsgData,
-        peer: &Peer,
-        noise: Vec<u8>,
-        peer_address: Option<SocketAddrV4>,
-        connection: Connection,
-        tx: mpsc::Sender<Result<Connection>>,
-    ) -> Result<()> {
-        let value = PeerHandshakePayloadBuilder::default()
-            .mode(HandshakeSteps::FromServer)
-            .peer_address(peer_address)
-            .noise(noise)
-            .build()?
-            .to_encoded_bytes()?;
-
-        let flush = self.rpc.relay(request, value.to_vec(), peer);
-        self.pending_connections.push(PendingConnection {
-            connection,
-            tx,
-            flushed: flush,
-        });
-        Ok(())
-    }
-
     pub fn bootstrap(&self) -> BootstrapFuture {
         self.rpc.bootstrap()
     }
@@ -1508,5 +1517,133 @@ impl Future for AnnounceClear {
             return x;
         }
         self.poll_pending_requests(cx)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// A server listening on a fresh key, with the channel its connections arrive on.
+    async fn server() -> Result<(DhtInner, Keypair, mpsc::Receiver<Result<Connection>>)> {
+        let mut server = DhtInner::with_config(
+            DhtConfig::default()
+                .empty_bootstrap_nodes()
+                .set_address("127.0.0.1:0".parse().unwrap()),
+        )
+        .await?;
+        let keypair = Keypair::default();
+        let (tx, rx) = mpsc::channel(8);
+        server.add_listening_key(keypair.clone(), tx);
+        Ok((server, keypair, rx))
+    }
+
+    /// A PEER_HANDSHAKE as a client sends it straight to `server`. Each call starts a new
+    /// handshake, with its own noise.
+    fn client_handshake(server: &DhtInner, server_key: &PublicKey) -> Result<RequestMsgData> {
+        let mut client_cipher =
+            Cipher::new_dht_init(None, server_key, &crate::namespace::PEER_HANDSHAKE)?;
+        let client_payload = NoisePayloadBuilder::default()
+            .firewall(Firewall::Open)
+            .addresses4(Some(vec!["127.0.0.1:1".parse().unwrap()]))
+            .udx(Some(
+                UdxInfoBuilder::default()
+                    .reusable_socket(false)
+                    .id(1)
+                    .build()?,
+            ))
+            .build()?
+            .to_encoded_bytes()?;
+        client_cipher.handshake_start(&client_payload)?;
+        let noise = client_cipher
+            .get_next_sendable_message()?
+            .expect("starting a handshake queues its first message");
+        let value = PeerHandshakePayloadBuilder::default()
+            .mode(HandshakeSteps::FromClient)
+            .noise(noise)
+            .build()?
+            .to_encoded_bytes()?;
+        Ok(RequestMsgData {
+            tid: 1,
+            to: Peer::new(server.local_addr()?),
+            command: commands::PEER_HANDSHAKE,
+            id: None,
+            token: None,
+            target: Some(generic_hash(&**server_key)),
+            value: Some(value.to_vec()),
+        })
+    }
+
+    /// Where the replies go. Kept open so they have somewhere to land.
+    fn client_socket() -> (std::net::UdpSocket, Peer) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = Peer::new(socket.local_addr().unwrap());
+        (socket, peer)
+    }
+
+    #[tokio::test]
+    async fn a_resent_handshake_gets_no_second_connection() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (_socket, client) = client_socket();
+        let handshake = client_handshake(&server, &keypair.public)?;
+
+        server.on_peer_handshake(&handshake, &client)?;
+        server.on_peer_handshake(&handshake, &client)?;
+
+        assert_eq!(server.pending_connections.len(), 1);
+        assert_eq!(server.answered_handshakes.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn different_handshakes_each_get_a_connection() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (_socket, client) = client_socket();
+
+        server.on_peer_handshake(&client_handshake(&server, &keypair.public)?, &client)?;
+        server.on_peer_handshake(&client_handshake(&server, &keypair.public)?, &client)?;
+
+        assert_eq!(server.pending_connections.len(), 2);
+        assert_eq!(server.answered_handshakes.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answered_handshake_is_forgotten_after_a_while() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (_socket, client) = client_socket();
+        let old = client_handshake(&server, &keypair.public)?;
+        server.on_peer_handshake(&old, &client)?;
+        for answered in server.answered_handshakes.values_mut() {
+            answered.answered_at = Instant::now()
+                .checked_sub(ANSWERED_HANDSHAKE_KEPT_FOR + Duration::from_secs(1))
+                .expect("the clock is past the keep time");
+        }
+
+        server.on_peer_handshake(&client_handshake(&server, &keypair.public)?, &client)?;
+
+        assert_eq!(server.answered_handshakes.len(), 1, "only the new one is kept");
+        // Resent after being forgotten, it is treated as new.
+        server.on_peer_handshake(&old, &client)?;
+        assert_eq!(server.pending_connections.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_handshake_in_a_mode_a_server_cannot_answer_is_an_error() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (_socket, client) = client_socket();
+        let mut handshake = client_handshake(&server, &keypair.public)?;
+        let (mut payload, _) = PeerHandshakePayload::decode(handshake.value.as_ref().unwrap())?;
+        payload.mode = HandshakeSteps::Reply;
+        handshake.value = Some(payload.to_encoded_bytes()?.to_vec());
+
+        assert!(matches!(
+            server.on_peer_handshake(&handshake, &client),
+            Err(Error::PeerHandshakeFailed(_))
+        ));
+        assert!(server.pending_connections.is_empty());
+        assert!(server.answered_handshakes.is_empty());
+        Ok(())
     }
 }
