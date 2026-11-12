@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
@@ -16,8 +15,6 @@ use super::message::MsgData;
 // Wrapper struct around UdxSocket that handles Messages
 pub struct MessageDataStream {
     socket: UdxSocket,
-    // Buffer for incoming messages that couldn't be processed immediately
-    recv_queue: VecDeque<(MsgData, SocketAddr)>,
     next_message: Option<RecvFuture>,
 }
 
@@ -25,7 +22,6 @@ impl MessageDataStream {
     pub fn new(socket: UdxSocket) -> Self {
         Self {
             socket,
-            recv_queue: Default::default(),
             next_message: Default::default(),
         }
     }
@@ -49,40 +45,25 @@ impl Stream for MessageDataStream {
     type Item = Result<(MsgData, SocketAddr)>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // First check if we have any buffered messages
-        if let Some(out) = self.recv_queue.pop_front() {
-            // always wake. We want to always be holding a future in self.next_message
-            cx.waker().wake_by_ref();
-            return Poll::Ready(Some(Ok(out)));
-        }
-
-        let mut fut = self
+        // Keep the receive future between polls: it holds our place in the socket's queue, and
+        // the socket wakes the waker it registered when a datagram arrives.
+        let mut next_message = self
             .next_message
             .take()
             .unwrap_or_else(|| self.socket.recv());
-        // Try to receive data from the socket
-        match Pin::new(&mut fut).poll(cx) {
-            Poll::Ready(Ok((addr, buff))) => {
-                // Try to decode the received message
-                match MsgData::decode(&buff) {
-                    Ok((msg, _rest)) => {
-                        debug_assert!(_rest.is_empty());
-
-                        self.recv_queue.push_back((msg, addr));
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
-                    // TODO we should pass through the address that we got this error from
-                    // but to do that we need to add a new: enum MsgDataStreamError and use it here
-                    Err(e) => Poll::Ready(Some(Err(e.into()))),
+        match Pin::new(&mut next_message).poll(cx) {
+            Poll::Ready(Ok((addr, buff))) => match MsgData::decode(&buff) {
+                Ok((msg, _rest)) => {
+                    debug_assert!(_rest.is_empty());
+                    Poll::Ready(Some(Ok((msg, addr))))
                 }
-            }
+                // TODO we should pass through the address that we got this error from
+                // but to do that we need to add a new: enum MsgDataStreamError and use it here
+                Err(e) => Poll::Ready(Some(Err(e.into()))),
+            },
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e.into()))),
             Poll::Pending => {
-                // TODO RMME this is a sad busy loop :/ seems like the inner tokio
-                // AsyncFd::poll_read_ready() is not waking as we would expect
-                cx.waker().wake_by_ref();
-                _ = self.next_message.insert(fut);
+                self.next_message = Some(next_message);
                 Poll::Pending
             }
         }
