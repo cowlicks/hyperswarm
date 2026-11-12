@@ -1003,30 +1003,24 @@ impl Stream for DhtInner {
             }
         });
 
-        match Stream::poll_next(Pin::new(&mut self.rpc), cx) {
-            Poll::Ready(x) => match x {
-                Some(y) => match y {
-                    dht_rpc::RpcEvent::CustomRequest(request) => {
-                        self.on_request(request)?;
-                    }
-                    dht_rpc::RpcEvent::ResponseResult(_response_ok) => {
-                        return Poll::Pending;
-                    }
-                    dht_rpc::RpcEvent::RoutingUpdated { .. } => {}
-                    dht_rpc::RpcEvent::Bootstrapped(_bootstrapped) => {}
-                    dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
-                    dht_rpc::RpcEvent::QueryResult(_query_result) => {
-                        return Poll::Pending;
-                    }
-                    dht_rpc::RpcEvent::QueryResponse(_in_response) => {
-                        return Poll::Pending;
-                    }
-                },
-                None => return Poll::Ready(None),
-            },
-            Poll::Pending => return Poll::Pending,
+        // Handle every event the rpc layer has ready. Returning after one would strand the rest:
+        // nothing wakes us for events that are already queued, only for new ones.
+        loop {
+            let event = match Stream::poll_next(Pin::new(&mut self.rpc), cx) {
+                Poll::Ready(Some(event)) => event,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            };
+            match event {
+                dht_rpc::RpcEvent::CustomRequest(request) => self.on_request(request)?,
+                dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
+                dht_rpc::RpcEvent::ResponseResult(_)
+                | dht_rpc::RpcEvent::RoutingUpdated { .. }
+                | dht_rpc::RpcEvent::Bootstrapped(_)
+                | dht_rpc::RpcEvent::QueryResult(_)
+                | dht_rpc::RpcEvent::QueryResponse(_) => {}
+            }
         }
-        Poll::Pending
     }
 }
 
