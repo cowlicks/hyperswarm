@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+### Fixed
+
+- A swarm polled from several tasks (a driver, `connections()`, `flush()`) could stop running when the task that polled it last stopped polling it, for example once `flush()` returned. The swarm now wakes every task that polls it.
+
 ### Removed
 
 

@@ -105,10 +105,48 @@ struct SwarmInner {
     connection_tx: mpsc::Sender<ConnectionEvent>,
     /// Pending connection futures
     pending_connections: FuturesUnordered<PendingConnection>,
-    waker: Option<Waker>,
+    /// Every task polling this swarm, see [`SwarmPollers`].
+    pollers: Arc<SwarmPollers>,
+    /// Wakes all of `pollers`. Everything below the swarm is polled with this waker.
+    wake_all_pollers: Waker,
     auto_connect_job: PeriodicJob,
     /// The hyperdht server, created lazily on first join with server mode
     server: Option<Server>,
+}
+
+/// The wakers of every task that has polled the swarm since it was last woken.
+///
+/// Several tasks poll one swarm: a driver, a [`ConnectionStream`], a short-lived
+/// [`Swarm::flush`]. What the swarm polls, down to the udx socket, keeps one waker each: whichever
+/// task polled last. If that task then stops polling the swarm, as `flush()` does when it finishes,
+/// later wakes go to it and nothing runs the swarm. So the swarm polls everything with one waker
+/// that wakes all of its pollers.
+#[derive(Debug, Default)]
+struct SwarmPollers {
+    wakers: std::sync::Mutex<Vec<Waker>>,
+}
+
+impl SwarmPollers {
+    fn register(&self, waker: &Waker) {
+        let mut wakers = self.wakers.lock().unwrap();
+        if !wakers.iter().any(|registered| registered.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+    }
+}
+
+impl std::task::Wake for SwarmPollers {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref()
+    }
+
+    /// Wake every poller once. Each registers again when it next polls.
+    fn wake_by_ref(self: &Arc<Self>) {
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
+        for waker in wakers {
+            waker.wake();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -121,11 +159,11 @@ impl Stream for SwarmInner {
     type Item = Result<SwarmEvent>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let _x = Pin::new(&mut self.dht).poll_next(cx);
+        self.pollers.register(cx.waker());
+        let wake_all_pollers = self.wake_all_pollers.clone();
+        let cx = &mut Context::from_waker(&wake_all_pollers);
 
-        if self.waker.is_none() {
-            self.waker = Some(cx.waker().clone());
-        }
+        let _x = Pin::new(&mut self.dht).poll_next(cx);
 
         self.poll_server(cx);
 
@@ -176,9 +214,7 @@ impl SwarmInner {
         }
     }
     fn maybe_wake(&self) {
-        if let Some(waker) = &self.waker {
-            waker.wake_by_ref();
-        }
+        self.wake_all_pollers.wake_by_ref();
     }
     // TODO Doing a clone of these for every poll is bad. Fix when we implement
     // PeerDiscovery sessions.
@@ -398,6 +434,8 @@ impl Swarm {
         let keypair = Keypair::default();
         let dht = Dht::with_config(config.dht_config).await?;
         let (connection_tx, connection_rx) = mpsc::channel(64);
+        let pollers = Arc::new(SwarmPollers::default());
+        let wake_all_pollers = Waker::from(pollers.clone());
 
         let inner = Arc::new(RwLock::new(SwarmInner {
             dht,
@@ -416,7 +454,8 @@ impl Swarm {
             retry_timer: RetryTimer::new(),
             connection_tx,
             pending_connections: Default::default(),
-            waker: Default::default(),
+            pollers,
+            wake_all_pollers,
             auto_connect_job: PeriodicJob::new(DEFAULT_AUTO_CONNECT_JOB_INTERVAL),
             server: None,
         }));
@@ -651,7 +690,47 @@ impl Future for PendingConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
     use super::*;
+
+    /// A waker that counts how often it is woken.
+    #[derive(Default)]
+    struct CountingWaker(AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// hrss polls one swarm from a long-lived driver task and from a short-lived `flush()`. The
+    /// udx socket keeps a single waker, so when `flush()` polled last and then finished, incoming
+    /// datagrams woke only its task and the driver never ran again.
+    #[tokio::test]
+    async fn a_datagram_wakes_a_poller_that_did_not_poll_last()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut swarm = Swarm::new(DhtConfig::default().empty_bootstrap_nodes()).await?;
+        let driver = Arc::new(CountingWaker::default());
+        let short_lived_poller = Arc::new(CountingWaker::default());
+        for poller in [&driver, &short_lived_poller] {
+            let waker = Waker::from(poller.clone());
+            let _ = Pin::new(&mut swarm).poll_next(&mut Context::from_waker(&waker));
+        }
+        let driver_wakes_before_datagram = driver.0.load(SeqCst);
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        sender.send_to(b"not a dht message", swarm.local_addr()?)?;
+
+        // udx receives on a task of its own, so give it a moment.
+        for _ in 0..100 {
+            if driver.0.load(SeqCst) > driver_wakes_before_datagram {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the datagram never woke the driver");
+    }
 
     #[tokio::test]
     async fn test_create_swarm() {
