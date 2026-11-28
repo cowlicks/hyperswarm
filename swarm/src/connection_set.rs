@@ -1,9 +1,17 @@
 //! The swarm's connections, at most one per remote public key.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use dht_rpc::IdBytes;
 use hyperdht::WeakConnection;
+
+/// How long a connection a peer opened to us may go without receiving anything before we take
+/// it for an orphan: a handshake we answered but the client never completed (its reply got
+/// lost, say). A real client sends at once.
+pub const ORPHANED_SERVER_CONNECTION_AFTER: Duration = Duration::from_secs(3);
 
 /// One remote peer's connection, or our attempt at one.
 #[derive(Debug)]
@@ -48,20 +56,36 @@ impl ConnectionInfo {
             .as_ref()
             .is_some_and(|connection| connection.is_closed())
     }
+
+    /// A connection the peer opened to us that has received nothing for
+    /// [`ORPHANED_SERVER_CONNECTION_AFTER`]: the client never completed it, so it only blocks
+    /// the peer's next attempt until UDX gives up on it.
+    pub fn looks_orphaned(&self) -> bool {
+        !self.client
+            && self.established.elapsed() >= ORPHANED_SERVER_CONNECTION_AFTER
+            && self
+                .connection
+                .as_ref()
+                .and_then(|connection| connection.upgrade())
+                .is_some_and(|connection| connection.bytes_received() == 0)
+    }
 }
 
 /// When a peer connects to us while we already have a connection (or an attempt) to it, whether
-/// to keep the incoming one. As in JS hyperswarm: yes if the existing one is gone; otherwise
-/// keep the connection initiated by the peer with the larger public key, which both peers work
-/// out the same way, so they keep the same connection. (JS also keeps the new one when the
-/// existing one has moved bytes both ways, taken as the other side having lost it and
-/// reconnecting; we don't count bytes.)
+/// to keep the incoming one. Yes if the existing one is gone (closed, or an orphan: see
+/// [`ConnectionInfo::looks_orphaned`]); otherwise, as in JS hyperswarm, keep the connection
+/// initiated by the peer with the larger public key, which both peers work out the same way,
+/// so they keep the same connection.
+///
+/// JS also keeps the new one when the existing one has moved bytes both ways, taken as the other
+/// side having lost it and reconnecting. Not copied: in a simultaneous dial where both
+/// connections already carry data, each side would keep a different one and both would die.
 pub fn keep_incoming_connection(
     our_public_key: &IdBytes,
     remote_public_key: &IdBytes,
-    existing_is_closed: bool,
+    existing_is_gone: bool,
 ) -> bool {
-    existing_is_closed || our_public_key.0 < remote_public_key.0
+    existing_is_gone || our_public_key.0 < remote_public_key.0
 }
 
 /// The swarm's connections, at most one per remote public key.

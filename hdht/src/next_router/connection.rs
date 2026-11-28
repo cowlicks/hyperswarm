@@ -251,6 +251,14 @@ impl Connection {
             .is_some_and(|udx_stream| udx_stream.closed())
     }
 
+    /// Bytes received on the connection's UDX stream so far. 0 before it is connected.
+    pub fn bytes_received(&self) -> usize {
+        r!(self)
+            .udx_stream
+            .as_ref()
+            .map_or(0, |udx_stream| udx_stream.stats().rx_bytes)
+    }
+
     /// A handle that does not keep the connection open: once every [`Connection`] is dropped,
     /// the connection closes and [`WeakConnection::upgrade`] returns `None`.
     pub fn downgrade(&self) -> WeakConnection {

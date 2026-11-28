@@ -232,7 +232,8 @@ impl SwarmInner {
             return true;
         };
         let our_public_key = IdBytes(*self.keypair.public);
-        if !keep_incoming_connection(&our_public_key, &remote_public_key, existing.is_closed()) {
+        let existing_is_gone = existing.is_closed() || existing.looks_orphaned();
+        if !keep_incoming_connection(&our_public_key, &remote_public_key, existing_is_gone) {
             debug!(
                 ?remote_public_key,
                 "duplicate connection: keeping ours, closing the one the peer opened"
