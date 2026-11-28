@@ -582,8 +582,126 @@ async fn a_swarm_does_not_connect_to_itself() -> Result<()> {
     swarm.flush().await?;
     wait!(1000);
 
-    assert_eq!(swarm.peers_count(), 0, "it took its own announcement for a peer");
+    assert_eq!(
+        swarm.peers_count(),
+        0,
+        "it took its own announcement for a peer"
+    );
     assert_eq!(swarm.connections_count(), 0, "it connected to itself");
     drive.abort();
+    Ok(())
+}
+
+/// Two swarms on one topic, each both announcing and looking up, so each dials the other.
+/// Each pair of peers must end up agreeing on one connection: exactly one session (by handshake
+/// hash) handed to the application on both sides. The other is closed. It used to keep both:
+/// connections a peer opened to us were never checked for duplicates.
+#[tokio::test]
+async fn two_peers_that_dial_each_other_keep_one_connection() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.bootstrap_addr().await?;
+    let topic = IdBytes::random();
+
+    let mut swarms = vec![];
+    let mut drivers = vec![];
+    let mut sessions = vec![];
+    for _ in 0..2 {
+        let swarm = Swarm::new(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
+        let mut driver = swarm.clone();
+        drivers.push(tokio::spawn(async move {
+            while driver.next().await.is_some() {}
+        }));
+        swarm.bootstrap().await?;
+        let mut connections = swarm.connections();
+        // Every session handed to the application, by handshake hash. The connections are
+        // kept: dropping every handle closes a connection, and the swarm would dial again.
+        sessions.push(tokio::spawn(async move {
+            let mut hashes = std::collections::BTreeSet::new();
+            let mut kept = vec![];
+            while let Ok(Some(Ok(event))) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), connections.next()).await
+            {
+                hashes.insert(event.connection.handshake_hash());
+                kept.push(event.connection);
+            }
+            (hashes, kept)
+        }));
+        swarms.push(swarm);
+    }
+    // Join, then look up again (leave and join), so each finds the other's announcement.
+    for _ in 0..2 {
+        for swarm in &swarms {
+            swarm.leave(&topic);
+            swarm.join(topic, JoinOpts::Both);
+        }
+        for swarm in &swarms {
+            swarm.flush().await?;
+        }
+    }
+
+    let (first, _first_connections) = sessions.remove(0).await.unwrap();
+    let (second, _second_connections) = sessions.remove(0).await.unwrap();
+    let shared: Vec<_> = first.intersection(&second).collect();
+    assert_eq!(
+        shared.len(),
+        1,
+        "sessions handed out: first {} second {}, both sides have {}",
+        first.len(),
+        second.len(),
+        shared.len()
+    );
+    for driver in drivers {
+        driver.abort();
+    }
+    Ok(())
+}
+
+/// When a connection closes, the swarm forgets it and dials the peer again. It used to keep the
+/// closed connection in its set forever, so it never reconnected.
+#[tokio::test]
+async fn a_closed_connection_is_dialed_again() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.bootstrap_addr().await?;
+    let topic = IdBytes::random();
+
+    let server = Swarm::new(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
+    let client = Swarm::new(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
+    let mut drivers = vec![];
+    for swarm in [&server, &client] {
+        let mut driver = swarm.clone();
+        drivers.push(tokio::spawn(async move {
+            while driver.next().await.is_some() {}
+        }));
+        swarm.bootstrap().await?;
+    }
+    let mut server_connections = server.connections();
+    let server_side = tokio::spawn(async move {
+        // Keep what the server is handed, so only the client's side closes.
+        let mut kept = vec![];
+        while let Some(Ok(event)) = server_connections.next().await {
+            kept.push(event.connection);
+        }
+    });
+    server.join(topic, JoinOpts::Server);
+    server.flush().await?;
+    let mut client_connections = client.connections();
+    client.join(topic, JoinOpts::Client);
+    client.flush().await?;
+
+    let first = timeout!(client_connections.next(), 5_000)
+        .expect("the client never connected")
+        .unwrap()?;
+    first.connection.destroy();
+    drop(first);
+
+    let second = timeout!(client_connections.next(), 10_000)
+        .expect("the client never connected again after its connection closed")
+        .unwrap()?;
+    assert_eq!(second.remote_public_key, server.public_key());
+
+    server_side.abort();
+    for driver in drivers {
+        driver.abort();
+    }
     Ok(())
 }

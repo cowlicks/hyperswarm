@@ -42,7 +42,7 @@ pub use crypto::{
     Keypair, PublicKey, make_signable_announce_or_unannounce, namespace,
     sign_announce_or_unannounce,
 };
-pub use next_router::connection::Connection;
+pub use next_router::connection::{Connection, WeakConnection};
 pub use server::Server;
 
 /// The publicly available hyperswarm DHT addresses

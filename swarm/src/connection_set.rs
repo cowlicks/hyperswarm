@@ -1,118 +1,94 @@
-//! Connection set for tracking active connections by public key
+//! The swarm's connections, at most one per remote public key.
 
 use std::{collections::HashMap, time::Instant};
 
 use dht_rpc::IdBytes;
+use hyperdht::WeakConnection;
 
-/// Information about an active connection
+/// One remote peer's connection, or our attempt at one.
 #[derive(Debug)]
 pub struct ConnectionInfo {
-    /// Whether we initiated the connection (client) or accepted it (server)
+    /// Whether we initiated it (client) or accepted it (server).
     pub client: bool,
-
-    /// Bytes read from this connection (for duplicate resolution)
-    pub bytes_read: u64,
-
-    /// Bytes written to this connection (for duplicate resolution)
-    pub bytes_written: u64,
-
-    /// When the connection was established
+    /// The connection, held weakly so the application decides how long it lives. `None` while
+    /// our own attempt is still in flight.
+    pub connection: Option<WeakConnection>,
+    /// When it was added.
     pub established: Instant,
 }
 
 impl ConnectionInfo {
-    /// Create a new ConnectionInfo
-    pub fn new(client: bool) -> Self {
+    /// Our attempt to connect, not yet answered.
+    pub fn pending_client() -> Self {
         Self {
-            client,
-            bytes_read: 0,
-            bytes_written: 0,
+            client: true,
+            connection: None,
             established: Instant::now(),
         }
     }
 
-    /// Total bytes transferred
-    pub fn bytes_transferred(&self) -> u64 {
-        self.bytes_read.saturating_add(self.bytes_written)
+    /// A connection that is up.
+    pub fn connected(client: bool, connection: WeakConnection) -> Self {
+        Self {
+            client,
+            connection: Some(connection),
+            established: Instant::now(),
+        }
+    }
+
+    /// Our own attempt, still in flight.
+    pub fn is_pending_client(&self) -> bool {
+        self.client && self.connection.is_none()
+    }
+
+    /// The connection is gone: every handle dropped, or closed from either end. An attempt
+    /// still in flight is not closed.
+    pub fn is_closed(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| connection.is_closed())
     }
 }
 
-/// Result of adding a connection to the set
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddResult {
-    /// New connection was added
-    Added,
-    /// Existing connection was kept (new was rejected as duplicate)
-    KeptExisting,
-    /// New connection replaced existing
-    Replaced,
+/// When a peer connects to us while we already have a connection (or an attempt) to it, whether
+/// to keep the incoming one. As in JS hyperswarm: yes if the existing one is gone; otherwise
+/// keep the connection initiated by the peer with the larger public key, which both peers work
+/// out the same way, so they keep the same connection. (JS also keeps the new one when the
+/// existing one has moved bytes both ways, taken as the other side having lost it and
+/// reconnecting; we don't count bytes.)
+pub fn keep_incoming_connection(
+    our_public_key: &IdBytes,
+    remote_public_key: &IdBytes,
+    existing_is_closed: bool,
+) -> bool {
+    existing_is_closed || our_public_key.0 < remote_public_key.0
 }
 
-/// A set of connections indexed by public key for deduplication
+/// The swarm's connections, at most one per remote public key.
 #[derive(Debug, Default)]
 pub struct ConnectionSet {
-    /// Connections indexed by public key
     connections: HashMap<IdBytes, ConnectionInfo>,
 }
 
 impl ConnectionSet {
     /// Create a new empty ConnectionSet
     pub fn new() -> Self {
-        Self {
-            connections: HashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Check if we have a connection to this peer
+    /// Whether we have a connection, or an attempt in flight, to this peer
     pub fn has(&self, public_key: &IdBytes) -> bool {
         self.connections.contains_key(public_key)
     }
 
-    /// Get connection info for a peer
+    /// The connection, or attempt, to this peer
     pub fn get(&self, public_key: &IdBytes) -> Option<&ConnectionInfo> {
         self.connections.get(public_key)
     }
 
-    /// Get mutable connection info for a peer
-    pub fn get_mut(&mut self, public_key: &IdBytes) -> Option<&mut ConnectionInfo> {
-        self.connections.get_mut(public_key)
-    }
-
-    /// Add a new connection, handling duplicates
-    ///
-    /// Duplicate resolution logic:
-    /// 1. If existing connection has transferred bytes but new hasn't, keep existing
-    /// 2. If new connection has transferred bytes but existing hasn't, replace
-    /// 3. If neither has transferred, tie-break by initiator (non-client wins)
-    pub fn add(&mut self, public_key: IdBytes, client: bool) -> AddResult {
-        if let Some(existing) = self.connections.get(&public_key) {
-            let existing_active = existing.bytes_transferred() > 0;
-
-            // New connection has no bytes yet
-            let new_active = false;
-
-            let keep_existing = if existing_active || new_active {
-                // If either has transferred data, keep the one that has
-                existing_active
-            } else {
-                // Neither has data - tie-break: non-client wins
-                !existing.client
-            };
-
-            if keep_existing {
-                return AddResult::KeptExisting;
-            }
-
-            // Replace existing
-            self.connections
-                .insert(public_key, ConnectionInfo::new(client));
-            AddResult::Replaced
-        } else {
-            // No existing connection
-            self.connections
-                .insert(public_key, ConnectionInfo::new(client));
-            AddResult::Added
-        }
+    /// Record a connection or attempt, replacing whatever was there
+    pub fn insert(&mut self, public_key: IdBytes, info: ConnectionInfo) {
+        self.connections.insert(public_key, info);
     }
 
     /// Remove a connection
@@ -120,7 +96,16 @@ impl ConnectionSet {
         self.connections.remove(public_key)
     }
 
-    /// Get the total number of connections
+    /// The peers whose connection has closed
+    pub fn closed(&self) -> Vec<IdBytes> {
+        self.connections
+            .iter()
+            .filter(|(_, info)| info.is_closed())
+            .map(|(public_key, _)| *public_key)
+            .collect()
+    }
+
+    /// Get the total number of connections, counting attempts in flight
     pub fn len(&self) -> usize {
         self.connections.len()
     }
@@ -130,29 +115,9 @@ impl ConnectionSet {
         self.connections.is_empty()
     }
 
-    /// Get the number of client-initiated connections
-    pub fn client_count(&self) -> usize {
-        self.connections.values().filter(|c| c.client).count()
-    }
-
-    /// Get the number of server-accepted connections
-    pub fn server_count(&self) -> usize {
-        self.connections.values().filter(|c| !c.client).count()
-    }
-
     /// Iterate over all public keys
     pub fn keys(&self) -> impl Iterator<Item = &IdBytes> {
         self.connections.keys()
-    }
-
-    /// Iterate over all connections
-    pub fn iter(&self) -> impl Iterator<Item = (&IdBytes, &ConnectionInfo)> {
-        self.connections.iter()
-    }
-
-    /// Iterate mutably over all connections
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&IdBytes, &mut ConnectionInfo)> {
-        self.connections.iter_mut()
     }
 }
 
@@ -161,68 +126,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_add_new_connection() {
-        let mut set = ConnectionSet::new();
-        let pk = IdBytes::random();
-
-        let result = set.add(pk, true);
-        assert_eq!(result, AddResult::Added);
-        assert!(set.has(&pk));
-        assert_eq!(set.len(), 1);
+    fn both_peers_keep_the_connection_the_larger_key_initiated() {
+        let smaller = IdBytes([1; 32]);
+        let larger = IdBytes([2; 32]);
+        // The larger key's side rejects the smaller key's incoming connection (keeping its own),
+        // and the smaller key's side keeps the larger key's incoming connection (dropping its
+        // own). Either way the larger key's connection survives.
+        assert!(!keep_incoming_connection(&larger, &smaller, false));
+        assert!(keep_incoming_connection(&smaller, &larger, false));
     }
 
     #[test]
-    fn test_duplicate_no_bytes_client_loses() {
-        let mut set = ConnectionSet::new();
-        let pk = IdBytes::random();
-
-        // Add server connection first
-        set.add(pk, false);
-        assert!(!set.get(&pk).unwrap().client);
-
-        // Try to add client connection - should be rejected
-        let result = set.add(pk, true);
-        assert_eq!(result, AddResult::KeptExisting);
-        assert!(!set.get(&pk).unwrap().client); // Still server
+    fn an_incoming_connection_replaces_one_that_is_gone() {
+        let smaller = IdBytes([1; 32]);
+        let larger = IdBytes([2; 32]);
+        assert!(keep_incoming_connection(&larger, &smaller, true));
     }
 
     #[test]
-    fn test_duplicate_with_bytes_wins() {
+    fn a_pending_attempt_is_not_closed() {
         let mut set = ConnectionSet::new();
         let pk = IdBytes::random();
-
-        // Add connection and simulate data transfer
-        set.add(pk, true);
-        set.get_mut(&pk).unwrap().bytes_read = 100;
-
-        // Try to add another connection - should be rejected because existing has data
-        let result = set.add(pk, false);
-        assert_eq!(result, AddResult::KeptExisting);
-    }
-
-    #[test]
-    fn test_remove() {
-        let mut set = ConnectionSet::new();
-        let pk = IdBytes::random();
-
-        set.add(pk, true);
-        assert!(set.has(&pk));
-
-        let removed = set.remove(&pk);
-        assert!(removed.is_some());
+        set.insert(pk, ConnectionInfo::pending_client());
+        assert!(set.get(&pk).unwrap().is_pending_client());
+        assert!(set.closed().is_empty());
+        assert!(set.remove(&pk).is_some());
         assert!(!set.has(&pk));
-    }
-
-    #[test]
-    fn test_counts() {
-        let mut set = ConnectionSet::new();
-
-        set.add(IdBytes::random(), true); // client
-        set.add(IdBytes::random(), true); // client
-        set.add(IdBytes::random(), false); // server
-
-        assert_eq!(set.len(), 3);
-        assert_eq!(set.client_count(), 2);
-        assert_eq!(set.server_count(), 1);
     }
 }

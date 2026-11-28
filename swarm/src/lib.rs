@@ -34,7 +34,7 @@ mod queue;
 mod retry;
 
 pub use config::SwarmConfig;
-pub use connection_set::{AddResult, ConnectionInfo, ConnectionSet};
+pub use connection_set::{ConnectionInfo, ConnectionSet, keep_incoming_connection};
 pub use error::{Error, Result};
 pub use peer_discovery::PeerDiscovery;
 pub use peer_info::{ConnectionState, PeerInfo, PeerOrigin, Priority, TrustLevel};
@@ -191,28 +191,96 @@ impl SwarmInner {
         let Some(server) = &mut self.server else {
             return;
         };
+        let mut incoming = Vec::new();
         while let Poll::Ready(Some(result)) = Pin::new(&mut *server).poll_next(cx) {
             match result {
-                Ok(connection) => {
-                    let remote_public_key = connection
-                        .get_remote_static()
-                        .map(IdBytes)
-                        .unwrap_or_else(|| panic!("Server connection without remote public key"));
-                    debug!(?remote_public_key, "server connection accepted");
-                    self.connections.add(remote_public_key, false);
-                    let _ = self.connection_tx.try_send(ConnectionEvent {
-                        connection,
-                        client: false,
-                        remote_public_key,
-                        topics: vec![],
-                    });
-                }
-                Err(e) => {
-                    error!(?e, "server connection error");
-                }
+                Ok(connection) => incoming.push(connection),
+                Err(e) => error!(?e, "server connection error"),
             }
         }
+        for connection in incoming {
+            let remote_public_key = connection
+                .get_remote_static()
+                .map(IdBytes)
+                .unwrap_or_else(|| panic!("Server connection without remote public key"));
+            if !self.accept_incoming_connection(remote_public_key, &connection) {
+                continue;
+            }
+            debug!(?remote_public_key, "server connection accepted");
+            self.connections.insert(
+                remote_public_key,
+                ConnectionInfo::connected(false, connection.downgrade()),
+            );
+            let _ = self.connection_tx.try_send(ConnectionEvent {
+                connection,
+                client: false,
+                remote_public_key,
+                topics: vec![],
+            });
+        }
     }
+    /// A peer connected to us while we already have a connection, or an attempt, to it. Decide
+    /// which to keep with JS's tie-break ([`keep_incoming_connection`]), which both peers apply
+    /// alike, and close the other. Returns whether to keep `incoming`. Our attempt still in flight
+    /// is discarded when it completes ([`Self::handle_connection_result`]).
+    fn accept_incoming_connection(
+        &self,
+        remote_public_key: IdBytes,
+        incoming: &Connection,
+    ) -> bool {
+        let Some(existing) = self.connections.get(&remote_public_key) else {
+            return true;
+        };
+        let our_public_key = IdBytes(*self.keypair.public);
+        if !keep_incoming_connection(&our_public_key, &remote_public_key, existing.is_closed()) {
+            debug!(
+                ?remote_public_key,
+                "duplicate connection: keeping ours, closing the one the peer opened"
+            );
+            incoming.destroy();
+            return false;
+        }
+        debug!(
+            ?remote_public_key,
+            existing_was_ours = existing.client,
+            "duplicate connection: keeping the one the peer opened, closing ours"
+        );
+        if let Some(existing) = existing.connection.as_ref().and_then(|c| c.upgrade()) {
+            existing.destroy();
+        }
+        true
+    }
+
+    /// Forget connections that have closed (from either end, or because the application dropped
+    /// them), so their peers can be connected to again, and schedule those reconnections.
+    fn remove_closed_connections(&mut self) {
+        for public_key in self.connections.closed() {
+            debug!(?public_key, "connection closed");
+            self.connections.remove(&public_key);
+            self.schedule_reconnect(public_key);
+        }
+    }
+
+    /// After a connection to `public_key` failed or closed: back off, then dial it again, if
+    /// it is a peer we discovered and still want.
+    fn schedule_reconnect(&mut self, public_key: IdBytes) {
+        let Some(peer_info) = self.peers.get_mut(&public_key) else {
+            return;
+        };
+        peer_info.disconnected(); // Increments attempts, updates priority
+
+        let should_retry = self.config.auto_retry
+            && peer_info.reconnecting
+            && !peer_info.trust.is_banned()
+            && peer_info.priority != Priority::VeryLow;
+        if should_retry {
+            peer_info.state = ConnectionState::Waiting;
+            let attempts = peer_info.attempts;
+            self.retry_timer
+                .schedule(RetryEntry::new(public_key, attempts));
+        }
+    }
+
     fn maybe_wake(&self) {
         self.wake_all_pollers.wake_by_ref();
     }
@@ -300,8 +368,6 @@ impl SwarmInner {
     fn handle_connection_result(&mut self, pk: IdBytes, result: hyperdht::Result<Connection>) {
         match result {
             Ok(connection) => {
-                debug!(?pk, "connection succeeded");
-
                 let topics: Vec<IdBytes> = self
                     .peers
                     .get_mut(&pk)
@@ -311,40 +377,46 @@ impl SwarmInner {
                     })
                     .unwrap_or_default();
 
-                let add_result = self.connections.add(pk, true);
-                if add_result != AddResult::KeptExisting {
-                    let _ = self.connection_tx.try_send(ConnectionEvent {
-                        connection,
-                        client: true,
-                        remote_public_key: pk,
-                        topics,
-                    });
+                // While we were connecting, the peer connected to us and won the tie-break
+                // (`accept_incoming_connection`), replacing our attempt.
+                if !self
+                    .connections
+                    .get(&pk)
+                    .is_some_and(|info| info.is_pending_client())
+                {
+                    debug!(
+                        ?pk,
+                        "connection succeeded, but the peer's own connection to us won"
+                    );
+                    connection.destroy();
+                    return;
                 }
+                debug!(?pk, "connection succeeded");
+                self.connections
+                    .insert(pk, ConnectionInfo::connected(true, connection.downgrade()));
+                let _ = self.connection_tx.try_send(ConnectionEvent {
+                    connection,
+                    client: true,
+                    remote_public_key: pk,
+                    topics,
+                });
             }
             Err(e) => {
                 debug!(?pk, ?e, "connection failed");
-
-                let Some(peer_info) = self.peers.get_mut(&pk) else {
-                    return;
-                };
-                peer_info.disconnected(); // Increments attempts, updates priority
-
-                // Schedule retry if enabled and not banned
-                let should_retry = self.config.auto_retry
-                    && peer_info.reconnecting
-                    && !peer_info.trust.is_banned()
-                    && peer_info.priority != Priority::VeryLow;
-
-                if should_retry {
-                    peer_info.state = ConnectionState::Waiting;
-                    let attempts = peer_info.attempts;
-                    self.retry_timer.schedule(RetryEntry::new(pk, attempts));
+                if self
+                    .connections
+                    .get(&pk)
+                    .is_some_and(|info| info.is_pending_client())
+                {
+                    self.connections.remove(&pk);
                 }
+                self.schedule_reconnect(pk);
             }
         }
     }
 
     fn auto_connect_job(&mut self) {
+        self.remove_closed_connections();
         for entry in self.retry_timer.get_ready() {
             let already_connected = self.connections.has(&entry.public_key);
 
@@ -403,6 +475,9 @@ impl SwarmInner {
                 (queued.public_key, relay_addresses)
             };
 
+            // Registered before it opens, so a connection from the peer meanwhile is a duplicate.
+            self.connections
+                .insert(pk, ConnectionInfo::pending_client());
             let pub_key = PublicKey::from(pk.0);
             let closest_nodes = (!relay_addresses.is_empty())
                 .then(|| relay_addresses.iter().map(Peer::from).collect());

@@ -2,7 +2,7 @@ use std::{
     mem::replace,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, Weak},
     task::{Context, Poll},
 };
 
@@ -10,7 +10,7 @@ use async_compat::Compat;
 use dht_rpc::Rpc;
 use futures::{Sink, Stream};
 use hypercore_handshake::{Cipher, CipherEvent, CipherIo, CipherTrait};
-use udx::HalfOpenStreamHandle;
+use udx::{HalfOpenStreamHandle, UdxStream};
 use uint24le_framing::Uint24LELengthPrefixedFraming;
 
 use crate::Error;
@@ -31,6 +31,9 @@ pub struct ConnectionInner {
     pub step: ConnStep,
     /// Optional RPC to poll for flushing responses (used by server-side connections)
     pub rpc: Option<Rpc>,
+    /// The UDX stream under the handshake's framing, once connected, kept so the connection can
+    /// be closed ([`Connection::destroy`]) and its closing seen ([`Connection::is_closed`]).
+    pub udx_stream: Option<UdxStream>,
 }
 
 impl std::fmt::Debug for ConnectionInner {
@@ -51,6 +54,7 @@ impl ConnectionInner {
             udx_local_id,
             step: ConnStep::Start(half_stream),
             rpc: None,
+            udx_stream: None,
         }
     }
 
@@ -65,6 +69,7 @@ impl ConnectionInner {
             udx_local_id,
             step: ConnStep::Start(half_stream),
             rpc: Some(rpc),
+            udx_stream: None,
         }
     }
     pub fn receive_next(&mut self, noise: Vec<u8>) -> Result<CipherEvent, Error> {
@@ -95,6 +100,7 @@ impl ConnectionInner {
 
         let framed_udx_stream = Uint24LELengthPrefixedFraming::new(Compat::new(stream.clone()));
         self.handshake_set_io(Box::new(framed_udx_stream));
+        self.udx_stream = Some(stream);
         self.step = ConnStep::Ready;
         Ok(())
     }
@@ -163,6 +169,7 @@ impl Connection {
                 udx_local_id,
                 step: ConnStep::Start(half_stream),
                 rpc: None,
+                udx_stream: None,
             })),
         }
     }
@@ -179,6 +186,7 @@ impl Connection {
                 udx_local_id,
                 step: ConnStep::Start(half_stream),
                 rpc: Some(rpc),
+                udx_stream: None,
             })),
         }
     }
@@ -224,6 +232,46 @@ impl Connection {
     /// Returns `None` until the handshake is complete.
     pub fn handshake_hash(&self) -> Option<Vec<u8>> {
         r!(self).handshake.handshake_hash().map(|h| h.to_vec())
+    }
+
+    /// Close the connection, for every handle to it: the remote sees it end, and reads here
+    /// end too. Does nothing before the connection is connected. JS's `conn.destroy()`.
+    pub fn destroy(&self) {
+        if let Some(udx_stream) = &r!(self).udx_stream {
+            // Closing starts at once; the returned future only reports when it has drained.
+            drop(udx_stream.close());
+        }
+    }
+
+    /// Whether the connection has closed, from either end. `false` before it is connected.
+    pub fn is_closed(&self) -> bool {
+        r!(self)
+            .udx_stream
+            .as_ref()
+            .is_some_and(|udx_stream| udx_stream.closed())
+    }
+
+    /// A handle that does not keep the connection open: once every [`Connection`] is dropped,
+    /// the connection closes and [`WeakConnection::upgrade`] returns `None`.
+    pub fn downgrade(&self) -> WeakConnection {
+        WeakConnection(Arc::downgrade(&self.inner))
+    }
+}
+
+/// A [`Connection`] handle that does not keep it open. See [`Connection::downgrade`].
+#[derive(Clone, Debug)]
+pub struct WeakConnection(Weak<RwLock<ConnectionInner>>);
+
+impl WeakConnection {
+    /// The connection, if some [`Connection`] handle still keeps it open.
+    pub fn upgrade(&self) -> Option<Connection> {
+        self.0.upgrade().map(|inner| Connection { inner })
+    }
+
+    /// Whether the connection is gone: every handle dropped, or closed from either end.
+    pub fn is_closed(&self) -> bool {
+        self.upgrade()
+            .is_none_or(|connection| connection.is_closed())
     }
 }
 
