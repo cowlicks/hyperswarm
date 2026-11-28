@@ -546,6 +546,19 @@ async fn protocol() -> Result<()> {
     Ok(())
 }
 
+/// A keypair passed in the config is the swarm's identity, so it can be kept across restarts.
+#[tokio::test]
+async fn a_swarm_uses_the_keypair_it_is_given() -> Result<()> {
+    let keypair = hyperswarm::Keypair::default();
+    let swarm = Swarm::with_config(
+        SwarmConfig::new(DhtConfig::default().empty_bootstrap_nodes()).keypair(keypair.clone()),
+    )
+    .await?;
+    assert_eq!(swarm.public_key(), IdBytes(*keypair.public));
+    assert_eq!(*swarm.keypair().public, *keypair.public);
+    Ok(())
+}
+
 /// A swarm that both announces and looks up a topic finds its own announcement. It must not
 /// connect to itself: it used to, adding a pointless connection (in hrss, a replication channel
 /// per core to itself). JS hyperswarm skips its own public key.

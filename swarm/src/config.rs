@@ -1,6 +1,7 @@
 //! Configuration for Swarm behavior
 
 use dht_rpc::DhtConfig;
+use hyperdht::Keypair;
 
 /// Default maximum parallel connection attempts
 pub const DEFAULT_MAX_PARALLEL: usize = 3;
@@ -21,6 +22,10 @@ pub struct SwarmConfig {
     pub auto_retry: bool,
     /// DHT configuration
     pub dht_config: DhtConfig,
+    /// The swarm's identity on the DHT. `None` (the default) generates a fresh one, so the
+    /// identity changes on every start and announcements from an earlier run point at a key
+    /// nobody holds until they expire. Pass the same keypair across restarts to keep it.
+    pub keypair: Option<Keypair>,
 }
 
 impl Default for SwarmConfig {
@@ -31,6 +36,7 @@ impl Default for SwarmConfig {
             auto_connect: true,
             auto_retry: true,
             dht_config: DhtConfig::default(),
+            keypair: None,
         }
     }
 }
@@ -65,6 +71,12 @@ impl SwarmConfig {
     /// Enable or disable auto-retry of failed connections
     pub fn auto_retry(mut self, enabled: bool) -> Self {
         self.auto_retry = enabled;
+        self
+    }
+
+    /// Use `keypair` as the swarm's identity instead of generating one
+    pub fn keypair(mut self, keypair: Keypair) -> Self {
+        self.keypair = Some(keypair);
         self
     }
 

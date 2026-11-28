@@ -436,7 +436,7 @@ impl Swarm {
     }
     /// Create a new Swarm with the given config
     pub async fn with_config(config: SwarmConfig) -> Result<Self> {
-        let keypair = Keypair::default();
+        let keypair = config.keypair.unwrap_or_default();
         let dht = Dht::with_config(config.dht_config).await?;
         let (connection_tx, connection_rx) = mpsc::channel(64);
         let pollers = Arc::new(SwarmPollers::default());
@@ -451,6 +451,7 @@ impl Swarm {
                 auto_connect: config.auto_connect,
                 auto_retry: config.auto_retry,
                 dht_config: DhtConfig::default(), // Not used after init
+                keypair: None,                    // Kept in `SwarmInner::keypair`
             },
             connections: ConnectionSet::new(),
             peers: HashMap::new(),
