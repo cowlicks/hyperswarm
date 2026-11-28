@@ -433,34 +433,31 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            match &mut self.iter {
-                Some(iter) => match iter.next() {
-                    Some(k) => return Some(k),
-                    None => self.iter = None,
-                },
-                None => {
-                    if let Some(i) = self.buckets_iter.next() {
-                        let bucket = &mut self.table.buckets[i.get()];
-                        if let Some(applied) = bucket.apply_pending() {
-                            self.table.applied_pending.push_back(applied)
-                        }
-                        let mut v: ArrayVec<[EntryView<_>; K_VALUE.get()]> = bucket
-                            .iter()
-                            .map(|(n, status)| EntryView {
-                                node: n.clone(),
-                                status,
-                            })
-                            .collect();
-                        v.sort_by(|a, b| {
-                            self.target
-                                .distance(a.as_ref())
-                                .cmp(&self.target.distance(b.as_ref()))
-                        });
-                        self.iter = Some(v.into_iter());
-                    } else {
-                        return None;
-                    }
+            if let Some(iter) = &mut self.iter {
+                if let Some(k) = iter.next() {
+                    return Some(k);
+                } else {
+                    self.iter = None;
                 }
+            } else {
+                let i = self.buckets_iter.next()?;
+                let bucket = &mut self.table.buckets[i.get()];
+                if let Some(applied) = bucket.apply_pending() {
+                    self.table.applied_pending.push_back(applied)
+                }
+                let mut v: ArrayVec<[EntryView<_>; K_VALUE.get()]> = bucket
+                    .iter()
+                    .map(|(n, status)| EntryView {
+                        node: n.clone(),
+                        status,
+                    })
+                    .collect();
+                v.sort_by(|a, b| {
+                    self.target
+                        .distance(a.as_ref())
+                        .cmp(&self.target.distance(b.as_ref()))
+                });
+                self.iter = Some(v.into_iter());
             }
         }
     }

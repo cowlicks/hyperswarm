@@ -448,8 +448,8 @@ impl ClosestPeersIter {
     #[expect(unused)] // TODO FIXME
     pub fn into_result(self) -> impl Iterator<Item = Peer> {
         self.closest_peers
-            .into_iter()
-            .filter_map(|(_, peer)| {
+            .into_values()
+            .filter_map(|peer| {
                 if let PeerState::Succeeded = peer.state {
                     Some(Peer {
                         id: Some(peer.id.0),
