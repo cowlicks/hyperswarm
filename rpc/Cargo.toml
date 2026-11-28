@@ -11,13 +11,10 @@ repository = "https://github.com/cowlicks/hyperswarm"
 keywords = ["dat", "peer-to-peer", "networking"]
 categories = ["network-programming", "asynchronous"]
 
-[build-dependencies]
-prost-build = "0.6.1"
-
 [dependencies]
 rand = "0.7.3"
 arrayvec = "0.5.1"
-uint = "0.8.3"
+uint = "0.10.0"
 futures = "0.3.5"
 wasm-timer = "0.2.4"
 fnv = "1.0.7"
@@ -38,14 +35,10 @@ version = "1.41.0"
 features = ["rt", "net", "sync"]
 
 [dev-dependencies]
-pretty_env_logger = "0.4.0"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 # Simulated NATs, so tests can cover what a node does when its own address is not the
 # address the network reaches it on.
 tapnat = { path = "../../tapnat" }
-
-[dev-dependencies.rusty_nodejs_repl]
-version = "0.2.2"
 
 [dev-dependencies.tokio]
 version = "1.41.0"

@@ -1,4 +1,4 @@
-#![expect(clippy::assign_op_pattern, clippy::manual_range_contains)]
+#![expect(clippy::manual_div_ceil)] // triggered inside `construct_uint!`
 // Copyright 2018 Parity Technologies (UK) Ltd.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
@@ -29,8 +29,8 @@ construct_uint! {
 }
 
 pub fn distance(a: &[u8], b: &[u8]) -> Distance {
-    let a = U256::from(a);
-    let b = U256::from(b);
+    let a = U256::from_big_endian(a);
+    let b = U256::from_big_endian(b);
     Distance(a ^ b)
 }
 
