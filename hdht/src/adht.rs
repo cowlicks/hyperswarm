@@ -65,6 +65,8 @@ pub struct ConnectFuture {
     dht: Arc<RwLock<DhtInner>>,
     query: TakableResult<FindPeer, Error>,
     pub_key: PublicKey,
+    /// Our identity in the handshake. `None` uses a fresh key.
+    local_keypair: Option<Keypair>,
     pending_handshake: Option<PeerHandshake>,
 }
 
@@ -96,11 +98,13 @@ impl Future for ConnectFuture {
             match Pin::new(&mut query).poll_next(cx) {
                 Poll::Ready(Some(Ok(Some(FindPeerResponse { response, .. })))) => {
                     // Try to start a handshake with this peer
+                    let mut args =
+                        PeerHandshakeArgs::new(self.pub_key.clone(), response.request.to.addr);
+                    if let Some(local_keypair) = &self.local_keypair {
+                        args = args.local_keypair(local_keypair.clone());
+                    }
                     let dht = self.dht.read().unwrap();
-                    if let Ok(handshake) = dht.peer_handshake(PeerHandshakeArgs::new(
-                        self.pub_key.clone(),
-                        response.request.to.addr,
-                    )) {
+                    if let Ok(handshake) = dht.peer_handshake(args) {
                         drop(dht); // Release lock before storing
                         self.pending_handshake = Some(handshake);
                         // Continue loop to poll the new handshake
@@ -165,7 +169,24 @@ impl Dht {
         self.inner
             .read()
             .unwrap()
-            .connect(pub_key, closest_nodes, self.inner.clone())
+            .connect(pub_key, closest_nodes, None, self.inner.clone())
+    }
+
+    /// [`Dht::connect`] with `local_keypair` as our identity in the handshake, so the server
+    /// knows us by it (JS: `dht.connect(publicKey, { keyPair })`). Hyperswarm uses its own
+    /// keypair, which is what lets both ends of a pair recognise a duplicate connection.
+    pub fn connect_with_keypair(
+        &self,
+        pub_key: PublicKey,
+        closest_nodes: Option<Vec<Peer>>,
+        local_keypair: Keypair,
+    ) -> ConnectFuture {
+        self.inner.read().unwrap().connect(
+            pub_key,
+            closest_nodes,
+            Some(local_keypair),
+            self.inner.clone(),
+        )
     }
     pub fn lookup(&self, target: IdBytes, commit: Commit) -> Result<Lookup> {
         self.inner.read().unwrap().lookup(target, commit)
@@ -745,7 +766,9 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             HandshakeSteps::FromClient => from_peer.addr,
             HandshakeSteps::FromRelay => php
                 .peer_address
-                .ok_or_else(|| Error::PeerHandshakeFailed("FROM_RELAY missing peer_address".into()))?
+                .ok_or_else(|| {
+                    Error::PeerHandshakeFailed("FROM_RELAY missing peer_address".into())
+                })?
                 .into(),
             other => {
                 return Err(Error::PeerHandshakeFailed(format!(
@@ -839,12 +862,14 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         &self,
         pub_key: PublicKey,
         closest_nodes: Option<Vec<Peer>>,
+        local_keypair: Option<Keypair>,
         dht: Arc<RwLock<DhtInner>>,
     ) -> ConnectFuture {
         ConnectFuture {
             dht,
             query: TakableResult::from_result(self.find_peer(&pub_key, closest_nodes)),
             pub_key,
+            local_keypair,
             pending_handshake: None,
         }
     }
@@ -925,6 +950,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             remote_public_key,
             relay_address,
             destination,
+            local_keypair,
         }: PeerHandshakeArgs,
     ) -> Result<PeerHandshake> {
         let SocketAddr::V4(addr) = self.rpc.local_addr()? else {
@@ -938,8 +964,20 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             })
             .transpose()?;
 
-        let mut hs =
-            Cipher::new_dht_init(None, &remote_public_key, &crate::namespace::PEER_HANDSHAKE)?;
+        let mut hs = match &local_keypair {
+            Some(local_keypair) => {
+                let (secret, public) = local_keypair.to_snow_secret_and_public_parts();
+                Cipher::new_dht_init_from_private(
+                    None,
+                    &snow_keypair_from_secret_and_public(secret, public),
+                    &remote_public_key,
+                    &crate::namespace::PEER_HANDSHAKE,
+                )?
+            }
+            None => {
+                Cipher::new_dht_init(None, &remote_public_key, &crate::namespace::PEER_HANDSHAKE)?
+            }
+        };
         let udx_local_id = self.id_maker.new_id();
         let np = NoisePayloadBuilder::default()
             .firewall(Firewall::Open)
@@ -1038,6 +1076,8 @@ pub struct PeerHandshakeArgs {
     remote_public_key: PublicKey,
     relay_address: Option<SocketAddr>,
     destination: SocketAddr,
+    /// Our identity in the handshake. `None` uses a fresh key.
+    local_keypair: Option<Keypair>,
 }
 
 impl PeerHandshakeArgs {
@@ -1046,7 +1086,14 @@ impl PeerHandshakeArgs {
             remote_public_key,
             relay_address: None,
             destination,
+            local_keypair: None,
         }
+    }
+
+    /// Handshake as `local_keypair`, so the server knows us by its public key.
+    pub fn local_keypair(mut self, local_keypair: Keypair) -> Self {
+        self.local_keypair = Some(local_keypair);
+        self
     }
 
     pub fn relay_address(mut self, relay_address: SocketAddr) -> Self {
@@ -1632,7 +1679,11 @@ mod test {
 
         server.on_peer_handshake(&client_handshake(&server, &keypair.public)?, &client)?;
 
-        assert_eq!(server.answered_handshakes.len(), 1, "only the new one is kept");
+        assert_eq!(
+            server.answered_handshakes.len(),
+            1,
+            "only the new one is kept"
+        );
         // Resent after being forgotten, it is treated as new.
         server.on_peer_handshake(&old, &client)?;
         assert_eq!(server.pending_connections.len(), 3);

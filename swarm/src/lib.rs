@@ -407,7 +407,9 @@ impl SwarmInner {
             let closest_nodes = (!relay_addresses.is_empty())
                 .then(|| relay_addresses.iter().map(Peer::from).collect());
             {
-                let future = self.dht.connect(pub_key, closest_nodes);
+                let future =
+                    self.dht
+                        .connect_with_keypair(pub_key, closest_nodes, self.keypair.clone());
                 self.pending_connections
                     .push(PendingConnection { pk, future });
                 self.maybe_wake();
@@ -535,7 +537,12 @@ impl Swarm {
 
     /// Connect to a peer by their public key
     pub fn connect(&self, pub_key: PublicKey) -> impl Future<Output = Result<Connection>> {
-        let fut = self.inner.read().unwrap().dht.connect(pub_key, None);
+        let fut = {
+            let inner = self.inner.read().unwrap();
+            inner
+                .dht
+                .connect_with_keypair(pub_key, None, inner.keypair.clone())
+        };
         async move { Ok(fut.await?) }
     }
 
@@ -556,11 +563,11 @@ impl Swarm {
         destination: std::net::SocketAddr,
     ) -> impl Future<Output = Result<Connection>> {
         let phs = {
-            self.inner
-                .read()
-                .unwrap()
-                .dht
-                .peer_handshake(PeerHandshakeArgs::new(remote_public_key, destination))
+            let inner = self.inner.read().unwrap();
+            inner.dht.peer_handshake(
+                PeerHandshakeArgs::new(remote_public_key, destination)
+                    .local_keypair(inner.keypair.clone()),
+            )
         };
         async move { phs.await.map_err(Into::into) }
     }
