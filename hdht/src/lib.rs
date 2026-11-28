@@ -127,9 +127,6 @@ pub enum Error {
     BadMsgFromPeer(String),
     #[error("Failed to decode message from peer data from a peer: {0}")]
     EncodingErrorFromPeer(EncodingError),
-    /// A peer asked for something this implementation does not support yet.
-    #[error("Not implemented: {0}")]
-    NotImplemented(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

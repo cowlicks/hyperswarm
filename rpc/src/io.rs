@@ -532,15 +532,13 @@ impl IoHandler {
             }
             MsgData::Reply(m) => trace!(name = self.name(), tid = m.tid, to=?socket, "TX:Reply"),
         }
-        match Sink::start_send(Pin::new(&mut self.message_stream), (msg, socket)) {
-            // Not sent, so `tx` is dropped unsignalled: whoever waits on it sees the send fail.
-            Err(error) => error!(?error, ?socket, "could not send a message; dropping it"),
-            Ok(()) => {
-                _ = Sink::poll_flush(Pin::new(&mut self.message_stream), cx);
-                if let Some(tx) = tx {
-                    _ = tx.send(());
-                }
-            }
+        if let Err(e) = Sink::start_send(Pin::new(&mut self.message_stream), (msg, socket)) {
+            error!(error =? e, "start_send error");
+            todo!()
+        }
+        _ = Sink::poll_flush(Pin::new(&mut self.message_stream), cx);
+        if let Some(tx) = tx {
+            _ = tx.send(());
         }
 
         if !self.pending_send.is_empty() {
