@@ -34,7 +34,7 @@ features = ["rt", "net", "sync", "time"]
 version = "2.2.0"
 
 [dependencies.udx]
-version = "0.2.0"
+version = "0.3.0"
 
 [dev-dependencies]
 async-process = "2.2.1"

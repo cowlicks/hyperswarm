@@ -28,7 +28,7 @@ tracing = "0.1.41"
 version = "2.1.0"
 
 [dependencies.udx]
-version = "0.2.0"
+version = "0.3.0"
 
 [dependencies.tokio]
 version = "1.41.0"
