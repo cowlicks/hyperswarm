@@ -1249,8 +1249,14 @@ impl RpcInner {
                         resp_data,
                     ))));
                 }
-                Command::Internal(_) => {
-                    todo!("I think this happens whene there is request that should be a query")
+                // Only pings are sent outside a query; any other internal reply without one is
+                // unexpected (or its query is gone). Not worth crashing over.
+                Command::Internal(command) => {
+                    warn!(
+                        ?command,
+                        from = ?resp_data.peer,
+                        "reply to an internal request that has no query; ignoring it"
+                    );
                 }
             },
         }

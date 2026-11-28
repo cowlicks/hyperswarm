@@ -383,12 +383,21 @@ impl DhtInner {
         use crate::commands::values;
         match command {
             values::PEER_HANDSHAKE => self.on_peer_handshake(&request, &peer)?,
-            values::PEER_HOLEPUNCH => todo!(),
+            values::PEER_HOLEPUNCH => {
+                return Err(Error::NotImplemented(
+                    "PEER_HOLEPUNCH: holepunching (hdht/HOLEPUNCHING.md)".into(),
+                ));
+            }
             values::FIND_PEER => self.on_find_peer(&request, &peer)?,
             values::LOOKUP => self.on_lookup(&request, &peer)?,
             values::ANNOUNCE => self.on_announce(*request, peer)?,
             values::UNANNOUNCE => self.on_unannounce(&request, &peer)?,
-            x => todo!("{x}"),
+            unknown => {
+                return Err(Error::BadMsgFromPeer(format!(
+                    "unknown command {unknown} from {}",
+                    peer.addr
+                )));
+            }
         }
         Ok(())
     }
@@ -562,18 +571,15 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 // (Implement later - not in this PR)
                 self.on_peer_handshake_as_relay_from_client(request, from_peer, php)
             }
-            HandshakeSteps::FromRelay => {
-                // TODO: Forward as FROM_SECOND_RELAY
-                // (Implement later - not in this PR)
-                todo!("relay FROM_RELAY")
-            }
+            HandshakeSteps::FromRelay => Err(Error::NotImplemented(
+                "relaying a PEER_HANDSHAKE that came through another relay (FROM_RELAY)".into(),
+            )),
             HandshakeSteps::FromServer => {
                 self.on_peer_handshake_as_relay_from_server(request, from_peer, php)
             }
-            HandshakeSteps::FromSecondRelay => {
-                // (Implement later - not in this PR)
-                todo!("relay FROM_SECOND_RELAY")
-            }
+            HandshakeSteps::FromSecondRelay => Err(Error::NotImplemented(
+                "relaying a PEER_HANDSHAKE from a second relay (FROM_SECOND_RELAY)".into(),
+            )),
             HandshakeSteps::Reply => {
                 // Relay should never receive Reply mode
                 Err(Error::PeerHandshakeFailed(
@@ -928,7 +934,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         }: PeerHandshakeArgs,
     ) -> Result<PeerHandshake> {
         let SocketAddr::V4(addr) = self.rpc.local_addr()? else {
-            todo!()
+            return Err(Error::Ipv6NotSupported);
         };
 
         let relay_address = relay_address
@@ -1021,7 +1027,15 @@ impl Stream for DhtInner {
                 Poll::Pending => return Poll::Pending,
             };
             match event {
-                dht_rpc::RpcEvent::CustomRequest(request) => self.on_request(request)?,
+                // A request we can't handle is that peer's problem, not ours: log it and go on
+                // to the next event rather than returning, which would also strand the events
+                // queued behind it.
+                dht_rpc::RpcEvent::CustomRequest(request) => {
+                    let from = request.peer.addr;
+                    if let Err(error) = self.on_request(request) {
+                        warn!(%from, %error, "could not handle a request from a peer");
+                    }
+                }
                 dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
                 dht_rpc::RpcEvent::ResponseResult(_)
                 | dht_rpc::RpcEvent::RoutingUpdated { .. }
@@ -1075,7 +1089,9 @@ impl Future for PeerHandshake {
         let hypercore_handshake::CipherEvent::HandshakePayload(payload) =
             self.connection.receive_next(phs.noise.clone())?
         else {
-            todo!()
+            return Poll::Ready(Err(Error::PeerHandshakeFailed(
+                "the reply's noise did not carry a handshake payload".into(),
+            )));
         };
         let (np, rest) = NoisePayload::decode(&payload)?;
         debug_assert!(rest.is_empty());
@@ -1636,6 +1652,64 @@ mod test {
         // Resent after being forgotten, it is treated as new.
         server.on_peer_handshake(&old, &client)?;
         assert_eq!(server.pending_connections.len(), 3);
+        Ok(())
+    }
+
+    /// `request` as the rpc layer hands it over, with `command`, from `from`.
+    fn as_custom_request(
+        request: RequestMsgData,
+        command: usize,
+        from: &Peer,
+    ) -> CustomCommandRequest {
+        CustomCommandRequest {
+            request: Box::new(request),
+            peer: from.clone(),
+            command: ExternalCommand(command),
+        }
+    }
+
+    /// Input a peer controls is an error for that request, never a panic of the whole node.
+    /// These used to be `todo!()`s: an unknown command, and `PEER_HOLEPUNCH`, which any JS peer
+    /// behind a NAT sends when it wants to connect to us.
+    #[tokio::test]
+    async fn an_unknown_command_or_a_holepunch_request_is_an_error_not_a_panic() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (_socket, client) = client_socket();
+        let request = client_handshake(&server, &keypair.public)?;
+
+        assert!(matches!(
+            server.on_request(as_custom_request(request.clone(), 99, &client)),
+            Err(Error::BadMsgFromPeer(_))
+        ));
+        assert!(matches!(
+            server.on_request(as_custom_request(
+                request,
+                commands::values::PEER_HOLEPUNCH,
+                &client
+            )),
+            Err(Error::NotImplemented(_))
+        ));
+        Ok(())
+    }
+
+    /// Multi-hop relaying is not implemented: a relay asked to forward a handshake that came
+    /// through another relay refuses with an error instead of panicking.
+    #[tokio::test]
+    async fn a_handshake_needing_a_second_relay_is_an_error_not_a_panic() -> Result<()> {
+        let (mut relay, _, _connections) = server().await?;
+        let (_socket, client) = client_socket();
+        // Addressed to a key this node doesn't listen on, so it acts as a relay.
+        let elsewhere = Keypair::default();
+        let handshake = client_handshake(&relay, &elsewhere.public)?;
+        for mode in [HandshakeSteps::FromRelay, HandshakeSteps::FromSecondRelay] {
+            let (mut payload, _) =
+                PeerHandshakePayload::decode(handshake.value.as_ref().unwrap())?;
+            payload.mode = mode;
+            assert!(matches!(
+                relay.on_peer_handshake_as_relay(&handshake, &client, payload),
+                Err(Error::NotImplemented(_))
+            ));
+        }
         Ok(())
     }
 
