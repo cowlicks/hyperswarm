@@ -753,6 +753,15 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 )));
             }
         };
+        debug!(
+            mode = ?php.mode,
+            from = %from_peer.addr,
+            %destination,
+            udx_local_id,
+            udx_remote_id,
+            tid = request.tid,
+            "server: new connection for PEER_HANDSHAKE"
+        );
         let connection = self.new_connection(destination, hs, udx_local_id, udx_remote_id)?;
         let flushed = self.send_handshake_reply(request, from_peer, &php, noise.clone())?;
         // Handed to the listener once the reply has been sent.
@@ -1070,13 +1079,20 @@ impl Future for PeerHandshake {
         };
         let (np, rest) = NoisePayload::decode(&payload)?;
         debug_assert!(rest.is_empty());
-        self.connection.connect(
-            phs.server_address.into(),
-            np.udx
-                .as_ref()
-                .expect("TODO response SHOULD have udx_info")
-                .id as u32,
-        )?;
+        let udx_remote_id = np
+            .udx
+            .as_ref()
+            .expect("TODO response SHOULD have udx_info")
+            .id as u32;
+        let server_address: SocketAddr = phs.server_address.into();
+        debug!(
+            %server_address,
+            udx_local_id = self.connection.udx_local_id(),
+            udx_remote_id,
+            replied_by = %resp.peer.addr,
+            "client: PEER_HANDSHAKE answered, connecting"
+        );
+        self.connection.connect(server_address, udx_remote_id)?;
         Poll::Ready(Ok(self.connection.clone()))
     }
 }
