@@ -263,7 +263,6 @@ impl CompactEncoding for PeerHandshakePayload {
 // same reason as `HolepunchPayload` below: the round-trip test makes these live under
 // `--all-targets` but not under a plain lib build, so an expectation would be unfulfilled in
 // one of the two configurations.
-#[expect(dead_code)]
 pub struct Holepunch {
     mode: HandshakeSteps,
     id: usize,
