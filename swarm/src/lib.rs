@@ -253,8 +253,13 @@ impl SwarmInner {
             return;
         }
 
+        let own_public_key = IdBytes(*self.keypair.public);
         for peer in response.peers {
             let pk = IdBytes(*peer.public_key);
+            // Our own announcement, found by our own lookup. As in JS hyperswarm, skip it.
+            if pk == own_public_key {
+                continue;
+            }
             // Convert relay addresses to SocketAddr
             let relay_addrs: Vec<std::net::SocketAddr> =
                 peer.relay_addresses.iter().map(|a| (*a).into()).collect();

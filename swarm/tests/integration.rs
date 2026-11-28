@@ -545,3 +545,32 @@ async fn protocol() -> Result<()> {
 
     Ok(())
 }
+
+/// A swarm that both announces and looks up a topic finds its own announcement. It must not
+/// connect to itself: it used to, adding a pointless connection (in hrss, a replication channel
+/// per core to itself). JS hyperswarm skips its own public key.
+#[tokio::test]
+async fn a_swarm_does_not_connect_to_itself() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.bootstrap_addr().await?;
+    let topic = IdBytes::random();
+
+    let swarm = Swarm::new(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
+    let mut driver = swarm.clone();
+    let drive = tokio::spawn(async move { while driver.next().await.is_some() {} });
+    swarm.bootstrap().await?;
+
+    swarm.join(topic, JoinOpts::Both);
+    swarm.flush().await?;
+    // The first lookup can run before the announcement lands. Look up again, the way hrss
+    // refreshes its lookups (leave, then join), so the announcement is found.
+    swarm.leave(&topic);
+    swarm.join(topic, JoinOpts::Both);
+    swarm.flush().await?;
+    wait!(1000);
+
+    assert_eq!(swarm.peers_count(), 0, "it took its own announcement for a peer");
+    assert_eq!(swarm.connections_count(), 0, "it connected to itself");
+    drive.abort();
+    Ok(())
+}
