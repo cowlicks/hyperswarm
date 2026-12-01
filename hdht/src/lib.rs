@@ -34,6 +34,7 @@ mod nat;
 mod next_router;
 mod persistent;
 mod server;
+mod socket_pool;
 
 pub mod adht;
 pub mod announcer;

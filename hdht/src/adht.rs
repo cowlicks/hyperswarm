@@ -38,6 +38,7 @@ use crate::{
     next_router::{StreamIdMaker, connection::Connection},
     persistent::{MAX_RECORDS_PER_TOPIC, PeerRecordCache, PeerRouter, RouterEntry},
     request_announce_or_unannounce_value,
+    socket_pool::SocketPool,
 };
 
 #[derive(Debug)]
@@ -354,6 +355,8 @@ pub struct DhtInner {
     /// handshake whose reply it didn't get, and JS answers that from a cache (`_connects` in
     /// `server.js`) rather than opening a second connection.
     answered_handshakes: HashMap<Vec<u8>, AnsweredHandshake>,
+    /// Sockets for connections to talk from. Every connection rides the main socket for now.
+    socket_pool: SocketPool,
 }
 
 impl DhtInner {
@@ -366,8 +369,11 @@ impl DhtInner {
             }
         }
 
+        let socket_factory = config.socket_factory.clone();
+        let rpc = Rpc::with_config(config).await?;
         Ok(Self {
-            rpc: Rpc::with_config(config).await?,
+            socket_pool: SocketPool::new(rpc.clone(), socket_factory),
+            rpc,
             id_maker: StreamIdMaker::new(),
             default_keypair: Default::default(),
             listening_keypairs: Default::default(),
@@ -886,9 +892,12 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         udx_local_id: u32,
         udx_remote_id: u32,
     ) -> Result<Connection> {
-        let half_stream = self.rpc.socket().create_stream(udx_local_id)?;
-        let connection =
-            Connection::new_with_rpc(cipher, udx_local_id, half_stream, self.rpc.clone());
+        let connection = Connection::new_with_rpc(
+            cipher,
+            udx_local_id,
+            &self.socket_pool.main(),
+            self.rpc.clone(),
+        )?;
         connection.connect(destination, udx_remote_id)?;
         Ok(connection)
     }
@@ -1040,8 +1049,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             .build()?
             .to_encoded_bytes()?;
 
-        let half_stream = self.rpc.socket().create_stream(udx_local_id)?;
-        let connection = Connection::new(hs, udx_local_id, half_stream);
+        let connection = Connection::new(hs, udx_local_id, &self.socket_pool.main())?;
 
         let o = OutRequestBuilder::new(Peer::new(destination), commands::PEER_HANDSHAKE)
             .value(peer_handshake_payload.into())
@@ -1621,6 +1629,30 @@ impl Future for AnnounceClear {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The pool's sockets come from the config's factory, which is how a test puts them on the
+    /// same simulated network as the main socket.
+    #[tokio::test]
+    async fn the_socket_pool_uses_the_configured_factory() -> Result<()> {
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut config = DhtConfig::default()
+            .empty_bootstrap_nodes()
+            .bind("127.0.0.1:0")?;
+        config.socket_factory = dht_rpc::SocketFactory::new({
+            let made = made.clone();
+            move || {
+                made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                udx::UdxSocket::bind("127.0.0.1:0")
+            }
+        });
+        let dht = DhtInner::with_config(config).await?;
+
+        let socket = dht.socket_pool.acquire()?;
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_ne!(socket.id(), SocketId::MAIN);
+        assert_eq!(dht.socket_pool.main().id(), SocketId::MAIN);
+        Ok(())
+    }
 
     /// A server listening on a fresh key, with the channel its connections arrive on.
     async fn server() -> Result<(DhtInner, Keypair, mpsc::Receiver<Result<Connection>>)> {

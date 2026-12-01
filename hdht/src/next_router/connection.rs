@@ -13,7 +13,7 @@ use hypercore_handshake::{Cipher, CipherEvent, CipherIo, CipherTrait};
 use udx::{HalfOpenStreamHandle, UdxStream};
 use uint24le_framing::Uint24LELengthPrefixedFraming;
 
-use crate::Error;
+use crate::{Error, socket_pool::SocketRef};
 
 #[derive(Debug)]
 pub enum ConnStep {
@@ -34,6 +34,9 @@ pub struct ConnectionInner {
     /// The UDX stream under the handshake's framing, once connected, kept so the connection can
     /// be closed ([`Connection::destroy`]) and its closing seen ([`Connection::is_closed`]).
     pub udx_stream: Option<UdxStream>,
+    /// The socket the connection rides on. Held so the node keeps reading it, and keeps it
+    /// attached, for as long as the connection lives.
+    pub socket: SocketRef,
 }
 
 impl std::fmt::Debug for ConnectionInner {
@@ -42,36 +45,13 @@ impl std::fmt::Debug for ConnectionInner {
             .field("handshake", &self.handshake)
             .field("udx_local_id", &self.udx_local_id)
             .field("step", &self.step)
+            .field("socket", &self.socket)
             //.field("rpc", &self.rpc)
             .finish()
     }
 }
 
 impl ConnectionInner {
-    pub fn new(handshake: Cipher, udx_local_id: u32, half_stream: HalfOpenStreamHandle) -> Self {
-        Self {
-            handshake,
-            udx_local_id,
-            step: ConnStep::Start(half_stream),
-            rpc: None,
-            udx_stream: None,
-        }
-    }
-
-    pub fn new_with_rpc(
-        handshake: Cipher,
-        udx_local_id: u32,
-        half_stream: HalfOpenStreamHandle,
-        rpc: Rpc,
-    ) -> Self {
-        Self {
-            handshake,
-            udx_local_id,
-            step: ConnStep::Start(half_stream),
-            rpc: Some(rpc),
-            udx_stream: None,
-        }
-    }
     pub fn receive_next(&mut self, noise: Vec<u8>) -> Result<CipherEvent, Error> {
         self.handshake.receive_next(noise);
         Ok(self
@@ -162,33 +142,42 @@ macro_rules! r {
 }
 
 impl Connection {
-    pub fn new(handshake: Cipher, udx_local_id: u32, half_stream: HalfOpenStreamHandle) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(ConnectionInner {
-                handshake,
-                udx_local_id,
-                step: ConnStep::Start(half_stream),
-                rpc: None,
-                udx_stream: None,
-            })),
-        }
-    }
-
-    pub fn new_with_rpc(
+    /// A connection whose UDX stream will ride on `socket`.
+    pub(crate) fn new(
         handshake: Cipher,
         udx_local_id: u32,
-        half_stream: HalfOpenStreamHandle,
+        socket: &SocketRef,
+    ) -> std::io::Result<Self> {
+        Self::with_rpc(handshake, udx_local_id, socket, None)
+    }
+
+    /// As [`Connection::new`], polling `rpc` too, so the server's reply gets flushed.
+    pub(crate) fn new_with_rpc(
+        handshake: Cipher,
+        udx_local_id: u32,
+        socket: &SocketRef,
         rpc: Rpc,
-    ) -> Self {
-        Self {
+    ) -> std::io::Result<Self> {
+        Self::with_rpc(handshake, udx_local_id, socket, Some(rpc))
+    }
+
+    fn with_rpc(
+        handshake: Cipher,
+        udx_local_id: u32,
+        socket: &SocketRef,
+        rpc: Option<Rpc>,
+    ) -> std::io::Result<Self> {
+        let half_stream = socket.socket().create_stream(udx_local_id)?;
+        Ok(Self {
             inner: Arc::new(RwLock::new(ConnectionInner {
                 handshake,
                 udx_local_id,
                 step: ConnStep::Start(half_stream),
-                rpc: Some(rpc),
+                rpc,
                 udx_stream: None,
+                socket: socket.clone(),
             })),
-        }
+        })
     }
     pub fn receive_next(&self, noise: Vec<u8>) -> Result<CipherEvent, Error> {
         w!(self).handshake.receive_next(noise);

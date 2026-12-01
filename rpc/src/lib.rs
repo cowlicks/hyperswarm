@@ -348,7 +348,30 @@ pub struct Rpc {
     inner: Arc<Mutex<RpcInner>>,
 }
 
+/// A handle to an [`Rpc`] node that does not keep it alive. See [`Rpc::downgrade`].
+#[derive(Clone)]
+pub struct WeakRpc {
+    inner: std::sync::Weak<Mutex<RpcInner>>,
+}
+
+impl WeakRpc {
+    /// The node, unless every [`Rpc`] handle to it has been dropped.
+    pub fn upgrade(&self) -> Option<Rpc> {
+        self.inner.upgrade().map(|inner| Rpc { inner })
+    }
+}
+
 impl Rpc {
+    /// A handle that can reach this node without keeping it alive.
+    ///
+    /// For things that may outlive the node but have to tell it something while it is still
+    /// around, such as a socket detaching itself when its last user lets go.
+    pub fn downgrade(&self) -> WeakRpc {
+        WeakRpc {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
     pub fn name(&self) -> String {
         self.inner.lock().unwrap().io.name().to_string()
     }
@@ -757,6 +780,39 @@ pub struct DhtConfig {
     /// defaults. Cleared by [`DhtConfig::empty_bootstrap_nodes`], so that "join no
     /// network" stays distinguishable from "no preference".
     pub allow_default_bootstrap: bool,
+    /// Makes the extra sockets a connection talks from, for holepunching. `rpc` never calls
+    /// it: it is here so that one config describes the whole node, and so a test can put
+    /// those sockets on the same simulated network as [`DhtConfig::socket`].
+    pub socket_factory: SocketFactory,
+}
+
+/// Makes a fresh socket each time it is asked. See [`DhtConfig::socket_factory`].
+#[derive(Clone)]
+pub struct SocketFactory(Arc<dyn Fn() -> std::io::Result<udx::UdxSocket> + Send + Sync>);
+
+impl SocketFactory {
+    pub fn new(
+        make_socket: impl Fn() -> std::io::Result<udx::UdxSocket> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(make_socket))
+    }
+
+    pub fn make_socket(&self) -> std::io::Result<udx::UdxSocket> {
+        (self.0)()
+    }
+}
+
+/// Binds every interface on a port the OS picks, as JS hyperdht's socket pool does.
+impl Default for SocketFactory {
+    fn default() -> Self {
+        Self::new(|| udx::UdxSocket::bind("0.0.0.0:0"))
+    }
+}
+
+impl std::fmt::Debug for SocketFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SocketFactory")
+    }
 }
 
 impl Default for DhtConfig {
@@ -775,6 +831,7 @@ impl Default for DhtConfig {
             address: None,
             allow_default_bootstrap: true,
             io_config: Default::default(),
+            socket_factory: Default::default(),
         }
     }
 }

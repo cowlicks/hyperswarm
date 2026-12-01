@@ -22,6 +22,7 @@ use crate::{
         Firewall, NoisePayload, NoisePayloadBuilder, PeerHandshakePayloadBuilder, UdxInfoBuilder,
     },
     next_router::connection::Connection,
+    socket_pool::SocketRef,
 };
 
 // TODO: swap this with rng thing later. We increment now bc we're debugging stuff.
@@ -106,7 +107,7 @@ impl Router {
         tid: Tid,
         remote_public_key: [u8; 32],
         local_addrs4: Option<Vec<SocketAddrV4>>,
-        socket: &UdxSocket,
+        socket: &SocketRef,
     ) -> Result<Vec<u8>, Error> {
         let mut hs =
             Cipher::new_dht_init(None, &remote_public_key, &crate::namespace::PEER_HANDSHAKE)?;
@@ -131,8 +132,7 @@ impl Router {
             .mode(crate::cenc::HandshakeSteps::FromClient)
             .build()?
             .to_encoded_bytes()?;
-        let half_stream = socket.create_stream(udx_local_id)?;
-        let conn = Connection::new(hs, udx_local_id, half_stream);
+        let conn = Connection::new(hs, udx_local_id, socket)?;
         self.connections.insert(tid, conn);
         Ok(peer_handshake_payload.into())
     }

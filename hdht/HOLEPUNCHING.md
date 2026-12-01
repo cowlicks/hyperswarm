@@ -111,7 +111,10 @@ every Rust payload sends as `false`, and JS's own `acquire` never reuses a socke
 | P4 | `SocketPool`, `SocketRef`, the factory, connections taking a `SocketRef` | A socket stays open while any clone lives and closes after the last |
 | P5 | Sample a pooled socket's NAT: the `autoSample` half of `nat.js` slice A left out | On `tapnat`: `Consistent` behind a port-restricted cone, `Random` behind a symmetric NAT, main socket's id unchanged in both |
 
-Progress: P1 done (`c962fb4`). P3 done: `MessageDataStream` yields `Incoming::Holepunch` for
+Progress: P4 done: `src/socket_pool.rs` (`SocketPool::acquire` / `main`, `SocketRef`),
+`DhtConfig::socket_factory`, `Rpc::downgrade`, and `Connection::new` taking a `SocketRef`.
+A `SocketRef` holds the node weakly, so a connection outliving its `Dht` does not keep the
+node alive. P1 done (`c962fb4`). P3 done (`64375df`): `MessageDataStream` yields `Incoming::Holepunch` for
 datagrams of a byte or less, raised as `RpcEvent::HolepunchDatagram` on attached sockets and
 dropped on the main one. Along the way, `c01e43f` fixed `RpcDhtRequestFuture` popping and
 discarding the node's queued events, which also affects `master`.
@@ -125,9 +128,13 @@ first real consumer of `src/nat.rs`, whose `#![allow(dead_code)]` can then come 
 
 **Known in advance.** Each udx socket spawns its own driver task
 (`async-udx/src/socket.rs:94`), which predates this work but becomes more visible once the
-random case opens 256 sockets. And whether a `UdxStream` holds a clone of its `UdxSocket` is
-unverified; check before P4, since it decides whether the "connection holds a `SocketRef`"
-rule is essential or belt and braces.
+random case opens 256 sockets.
+
+**Checked during P4.** An open `UdxStream` holds no socket handle, but udx keeps a socket's
+driver running while it has any streams (`async-udx/src/socket.rs:213`), so streams keep
+their socket alive without the pool counting them. A connection holds a `SocketRef` only so
+the node keeps reading its socket. A half-open stream dropped unconnected used to leak its
+socket through a reference cycle; fixed in async-udx `3505b08`, which slice E depends on.
 
 ### Slice C: the relay path
 
