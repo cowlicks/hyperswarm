@@ -111,7 +111,15 @@ every Rust payload sends as `false`, and JS's own `acquire` never reuses a socke
 | P4 | `SocketPool`, `SocketRef`, the factory, connections taking a `SocketRef` | A socket stays open while any clone lives and closes after the last |
 | P5 | Sample a pooled socket's NAT: the `autoSample` half of `nat.js` slice A left out | On `tapnat`: `Consistent` behind a port-restricted cone, `Random` behind a symmetric NAT, main socket's id unchanged in both |
 
-Progress: P4 done: `src/socket_pool.rs` (`SocketPool::acquire` / `main`, `SocketRef`),
+Progress: **slice P is done.** P5: `src/nat_sampler.rs`, a port of `autoSample`, as a future
+that pings up to 4 nodes from a pooled socket (most recently seen first, skipping the 5
+newest when the table has 8 or more, then one more round if short) and feeds each reply's
+`to` into `Nat`. Tested on `tapnat`: `Consistent` behind a port-restricted cone, advertising
+the pooled socket's own external address; `Random` behind a symmetric NAT, advertising the
+host with port 0; the node's id unchanged in both. Two differences from JS, both open:
+rpc resends a ping up to 3 times where JS sends once (`retry: false`), so a dead node costs
+~3s rather than ~1s; and the sampler is told the node is firewalled, since nothing measures
+that yet (the `PING_NAT` gap). P4 done (`8ab81db`): `src/socket_pool.rs` (`SocketPool::acquire` / `main`, `SocketRef`),
 `DhtConfig::socket_factory`, `Rpc::downgrade`, and `Connection::new` taking a `SocketRef`.
 A `SocketRef` holds the node weakly, so a connection outliving its `Dht` does not keep the
 node alive. P1 done (`c962fb4`). P3 done (`64375df`): `MessageDataStream` yields `Incoming::Holepunch` for
@@ -123,8 +131,9 @@ P2 done (`2fe5134`): `Rpc::attach_socket` / `detach_socket`, tested in
 that a request *arriving* on an attached socket stays out of the routing table, which needs a
 peer the node can have met no other way.
 
-P5 is the milestone. It exercises every job above except hosting a stream, and it is the
-first real consumer of `src/nat.rs`, whose `#![allow(dead_code)]` can then come off.
+P5 is the milestone. It exercises every job above except hosting a stream. (This plan
+said `src/nat.rs` could then drop its `#![allow(dead_code)]`, which was wrong: only tests use
+the sampler until the puncher does, so both modules keep it until slice E.)
 
 **Known in advance.** Each udx socket spawns its own driver task
 (`async-udx/src/socket.rs:94`), which predates this work but becomes more visible once the

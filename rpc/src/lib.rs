@@ -439,6 +439,21 @@ impl Rpc {
         self.inner.lock().unwrap().reply_command(resp)
     }
 
+    /// Every node in the routing table, the one heard from most recently first.
+    ///
+    /// JS keeps `dht.nodes` in this order and NAT sampling walks it from `latest`: a node
+    /// heard from a moment ago is the likeliest to answer now.
+    pub fn nodes_by_recency(&self) -> Vec<Peer> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut nodes: Vec<_> = inner
+            .kbuckets
+            .iter()
+            .map(|entry| (entry.node.value.last_seen, entry.node.value.addr))
+            .collect();
+        nodes.sort_by(|(seen_a, _), (seen_b, _)| seen_b.cmp(seen_a));
+        nodes.into_iter().map(|(_, addr)| Peer::new(addr)).collect()
+    }
+
     pub fn closer_nodes(&self, key: IdBytes) -> Vec<Peer> {
         self.inner.lock().unwrap().closer_nodes(key, K_VALUE.into())
     }

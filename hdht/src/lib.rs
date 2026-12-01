@@ -31,6 +31,7 @@ use crate::cenc::HandshakeSteps;
 mod cenc;
 mod crypto;
 mod nat;
+mod nat_sampler;
 mod next_router;
 mod persistent;
 mod server;
