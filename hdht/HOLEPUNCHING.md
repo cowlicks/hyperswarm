@@ -111,6 +111,11 @@ every Rust payload sends as `false`, and JS's own `acquire` never reuses a socke
 | P4 | `SocketPool`, `SocketRef`, the factory, connections taking a `SocketRef` | A socket stays open while any clone lives and closes after the last |
 | P5 | Sample a pooled socket's NAT: the `autoSample` half of `nat.js` slice A left out | On `tapnat`: `Consistent` behind a port-restricted cone, `Random` behind a symmetric NAT, main socket's id unchanged in both |
 
+Progress: P1 done (`c962fb4`). P2 done: `Rpc::attach_socket` / `detach_socket`, tested in
+`../rpc/tests/attached_socket.rs`, each test checked to fail with its fix removed. Untested:
+that a request *arriving* on an attached socket stays out of the routing table, which needs a
+peer the node can have met no other way.
+
 P5 is the milestone. It exercises every job above except hosting a stream, and it is the
 first real consumer of `src/nat.rs`, whose `#![allow(dead_code)]` can then come off.
 

@@ -28,7 +28,7 @@ pub use crate::{
     cenc::{generic_hash, id_from_address},
     commit::Commit,
     io::{InResponse, OutRequestBuilder, SocketId},
-    message::{ReplyMsgData, RequestMsgData, RequestMsgDataInner},
+    message::{MsgData, ReplyMsgData, RequestMsgData, RequestMsgDataInner},
     periodic_job::PeriodicJob,
     query::{ClosestPeersIterConfig, CommandQuery, CommandQueryResponse, QueryId, QueryResult},
     // `DhtConfig::socket` is public, so the type it holds has to be nameable from outside:
@@ -368,6 +368,38 @@ impl Rpc {
     }
     pub fn socket(&self) -> udx::UdxSocket {
         self.inner.lock().unwrap().socket()
+    }
+
+    /// Read and send on `socket` as well as the main one, the way a JS dht-rpc node handles
+    /// messages from any socket it is handed.
+    ///
+    /// Requests sent from the returned id with [`OutRequestBuilder::socket`] are answered on
+    /// it, requests arriving on it are dispatched like any other with
+    /// [`CustomCommandRequest::socket`] set to it, and replies go back out on it. Its traffic
+    /// is external: see [`SocketId`]. Holepunching is the user: each connection talks from a
+    /// socket of its own so that it has a NAT mapping of its own.
+    pub fn attach_socket(&self, socket: udx::UdxSocket) -> SocketId {
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.io.attach_socket(socket);
+        // A task parked on this node has to poll it again to start reading the new socket.
+        inner.wakers.wake_all();
+        id
+    }
+
+    /// Stop using a socket from [`Rpc::attach_socket`] and drop this node's handle on it.
+    ///
+    /// Requests from it still awaiting a reply fail at once rather than timing out, and
+    /// nothing queued to go out on it is sent.
+    ///
+    /// # Panics
+    ///
+    /// If `socket` is [`SocketId::MAIN`].
+    pub fn detach_socket(&self, socket: SocketId) {
+        let mut inner = self.inner.lock().unwrap();
+        for tid in inner.io.detach_socket(socket) {
+            // Dropping the sender is what fails the request's future.
+            inner.pending_requests.remove(&tid);
+        }
     }
     pub fn is_bootstrapped(&self) -> bool {
         self.inner.lock().unwrap().is_bootstrapped()
@@ -1223,6 +1255,13 @@ impl RpcInner {
                 .send(resp_data.clone())
                 .inspect_err(|e| error!("Failed to send result to pending request: {e:?}"));
         }
+        // An attached socket's traffic is external: its `to` is that socket's address, not
+        // ours, and a peer met through it is a connection's business, not the routing
+        // table's. JS draws the same line in `_addNodeFromNetwork(!external, ..)`.
+        if resp_data.socket != SocketId::MAIN {
+            return;
+        }
+
         // A reply's `to` is where the responder actually saw our packet come from, which
         // makes it the one trustworthy report of our own address.
         self.sample_own_address(&resp_data.response.to);
@@ -1292,7 +1331,10 @@ impl RpcInner {
         peer: Peer,
         socket: SocketId,
     ) -> Result<Option<RpcEvent>> {
-        if let Some(id) = validate_id(&request.id, &peer) {
+        // External traffic stays out of the routing table. See `on_response`.
+        if socket == SocketId::MAIN
+            && let Some(id) = validate_id(&request.id, &peer)
+        {
             self.add_node(id, peer.clone(), None, Some(SocketAddr::from(&request.to)));
         }
 

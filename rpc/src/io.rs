@@ -8,7 +8,7 @@ use futures::{
 };
 use rand::Rng;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io,
     pin::Pin,
     sync::atomic::{AtomicU16, Ordering},
@@ -46,8 +46,12 @@ pub type Tid = u16;
 /// by passing a socket in a request's or reply's options (`opts.socket`), and a reply goes back
 /// out the socket its request came in on unless told otherwise.
 ///
-/// Only [`SocketId::MAIN`] can be named for now. Nothing outside this crate can construct any
-/// other, so nothing can address a socket that does not exist.
+/// Any other id comes from [`crate::Rpc::attach_socket`], and ids are never reused, so a
+/// stale one names nothing rather than some later socket.
+///
+/// Traffic on any socket but the main one is *external*, as JS dht-rpc calls it: it carries
+/// no node id, because an id is the hash of the main socket's address and would fail any
+/// peer's check, and it never feeds the routing table or the node's view of its own address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SocketId(u32);
 
@@ -245,7 +249,12 @@ struct InflightRequest {
 pub struct IoHandler {
     id: Observer<IdBytes>,
     ephemeral: bool,
+    /// The main socket. See [`SocketId::MAIN`].
     message_stream: MessageDataStream,
+    /// Sockets attached with [`IoHandler::attach_socket`].
+    attached_streams: BTreeMap<SocketId, MessageDataStream>,
+    /// The number behind the next [`SocketId`] handed out. Only ever goes up.
+    next_socket_number: u32,
     /// Messages to send, and the socket each leaves from
     pending_send: VecDeque<(SocketId, OutMessage)>,
     /// Current message
@@ -267,6 +276,8 @@ impl IoHandler {
             id,
             ephemeral: config.ephemeral,
             message_stream,
+            attached_streams: Default::default(),
+            next_socket_number: SocketId::MAIN.0 + 1,
             pending_send: Default::default(),
             pending_flush: None,
             pending_recv: Default::default(),
@@ -307,6 +318,58 @@ impl IoHandler {
     }
     pub fn socket(&self) -> udx::UdxSocket {
         self.message_stream.socket()
+    }
+
+    /// Start reading `socket` and allow sending from it. See [`crate::Rpc::attach_socket`].
+    pub fn attach_socket(&mut self, socket: udx::UdxSocket) -> SocketId {
+        let id = SocketId(self.next_socket_number);
+        self.next_socket_number = self
+            .next_socket_number
+            .checked_add(1)
+            .expect("ran out of socket ids");
+        self.attached_streams
+            .insert(id, MessageDataStream::new(socket));
+        // Whoever polls us has to poll once more for the new socket to register its waker.
+        self.maybe_wake();
+        id
+    }
+
+    /// Stop reading `socket` and drop our handle on it. Anything queued to go out on it is
+    /// dropped, and so are its requests still awaiting a reply, whose tids are returned so
+    /// the layer above can tell whoever is waiting on them. They are not counted as timeouts:
+    /// the peer did nothing wrong, we just stopped listening.
+    pub fn detach_socket(&mut self, socket: SocketId) -> Vec<Tid> {
+        assert_ne!(
+            socket,
+            SocketId::MAIN,
+            "the main socket is the node itself and cannot be detached"
+        );
+        if self.attached_streams.remove(&socket).is_none() {
+            return vec![];
+        }
+        self.pending_send
+            .retain(|(send_from, _)| *send_from != socket);
+        if matches!(&self.pending_flush, Some((send_from, _)) if *send_from == socket) {
+            self.pending_flush = None;
+        }
+        let abandoned: Vec<Tid> = self
+            .pending_recv
+            .iter()
+            .filter(|(_, req)| req.socket == socket)
+            .map(|(tid, _)| *tid)
+            .collect();
+        for tid in &abandoned {
+            self.pending_recv.remove(tid);
+        }
+        abandoned
+    }
+
+    fn stream_mut(&mut self, socket: SocketId) -> Option<&mut MessageDataStream> {
+        if socket == SocketId::MAIN {
+            Some(&mut self.message_stream)
+        } else {
+            self.attached_streams.get_mut(&socket)
+        }
     }
     /// TODO check this is correct.
     pub fn token(&self, peer: &Peer, secret_index: usize) -> crate::Result<[u8; 32]> {
@@ -558,11 +621,13 @@ impl IoHandler {
             },
             msg => (send_from, msg, false),
         };
-        debug_assert_eq!(
-            send_from,
-            SocketId::MAIN,
-            "only the main socket exists until sockets can be attached"
-        );
+        if self.stream_mut(send_from).is_none() {
+            // Queued before its socket was detached. Dropping the message drops any sender
+            // waiting on it too, so nobody is left waiting.
+            debug!(name = self.name(), socket =? send_from, "dropping a message for a detached socket");
+            cx.waker().wake_by_ref();
+            return None;
+        }
         let out = match &msg {
             OutMessage::Request((query_id, message, _tx)) => {
                 let tid = message.tid;
@@ -591,18 +656,26 @@ impl IoHandler {
             OutMessage::Resend(_) => unreachable!("resolved above"),
         };
 
-        let (msg, socket, tx) = msg.into_sendable();
+        let (mut msg, socket, tx) = msg.into_sendable();
+        if send_from != SocketId::MAIN {
+            // External traffic carries no id. See [`SocketId`].
+            match &mut msg {
+                MsgData::Request(m) => m.id = None,
+                MsgData::Reply(m) => m.id = None,
+            }
+        }
         match &msg {
             MsgData::Request(m) => {
                 trace!(name=self.name(), tid = m.tid, cmd =% m.command, to=?socket, "TX:Request")
             }
             MsgData::Reply(m) => trace!(name = self.name(), tid = m.tid, to=?socket, "TX:Reply"),
         }
-        if let Err(e) = Sink::start_send(Pin::new(&mut self.message_stream), (msg, socket)) {
+        let stream = self.stream_mut(send_from).expect("checked above");
+        if let Err(e) = Sink::start_send(Pin::new(&mut *stream), (msg, socket)) {
             error!(error =? e, "start_send error");
             todo!()
         }
-        _ = Sink::poll_flush(Pin::new(&mut self.message_stream), cx);
+        _ = Sink::poll_flush(Pin::new(stream), cx);
         if let Some(tx) = tx {
             _ = tx.send(());
         }
@@ -692,19 +765,33 @@ impl Stream for IoHandler {
             return Poll::Ready(Some(out));
         }
 
-        // read from socket
-        match Stream::poll_next(Pin::new(&mut pin.message_stream), cx) {
-            Poll::Ready(Some(Ok((msg, rinfo)))) => {
-                let out = pin.on_message(msg, rinfo, SocketId::MAIN);
+        // Read from the sockets, the main one first. One message per poll, so a flood on the
+        // main socket would delay the others; fine while they carry a connection's handful of
+        // messages, worth revisiting if that changes.
+        let mut received = match Stream::poll_next(Pin::new(&mut pin.message_stream), cx) {
+            Poll::Ready(Some(result)) => Some((SocketId::MAIN, result)),
+            _ => None,
+        };
+        if received.is_none() {
+            for (socket, stream) in pin.attached_streams.iter_mut() {
+                if let Poll::Ready(Some(result)) = Stream::poll_next(Pin::new(stream), cx) {
+                    received = Some((*socket, result));
+                    break;
+                }
+            }
+        }
+        match received {
+            Some((socket, Ok((msg, rinfo)))) => {
+                let out = pin.on_message(msg, rinfo, socket);
                 cx.waker().wake_by_ref();
                 return Poll::Ready(Some(out));
             }
-            Poll::Ready(Some(Err(err))) => {
+            Some((socket, Err(err))) => {
                 let out = IoHandlerEvent::InSocketErr { err };
-                error!(name = pin.name(), "{out:#?}");
+                error!(name = pin.name(), socket =? socket, "{out:#?}");
                 return Poll::Ready(Some(out));
             }
-            _ => {}
+            None => {}
         }
 
         //if pin.last_rotation + pin.rotation > Instant::now() {
