@@ -20,7 +20,7 @@ use compact_encoding::CompactEncoding;
 use dht_rpc::{
     BootstrapFuture, Commit, CustomCommandRequest, DhtConfig, ExternalCommand, IdBytes, InResponse,
     OutRequestBuilder, Peer, QueryArgs, QueryId, QueryNext, RequestMsgData, Rpc,
-    RpcDhtRequestFuture, commands::PING, generic_hash,
+    RpcDhtRequestFuture, SocketId, commands::PING, generic_hash,
 };
 use futures::{Stream, stream::FuturesUnordered};
 use hypercore_handshake::{Cipher, snow_keypair_from_secret_and_public};
@@ -399,16 +399,17 @@ impl DhtInner {
             request,
             peer,
             command: ExternalCommand(command),
+            socket,
         }: CustomCommandRequest,
     ) -> Result<()> {
         use crate::commands::values;
         match command {
-            values::PEER_HANDSHAKE => self.on_peer_handshake(&request, &peer)?,
+            values::PEER_HANDSHAKE => self.on_peer_handshake(&request, &peer, socket)?,
             values::PEER_HOLEPUNCH => todo!(),
-            values::FIND_PEER => self.on_find_peer(&request, &peer)?,
-            values::LOOKUP => self.on_lookup(&request, &peer)?,
-            values::ANNOUNCE => self.on_announce(*request, peer)?,
-            values::UNANNOUNCE => self.on_unannounce(&request, &peer)?,
+            values::FIND_PEER => self.on_find_peer(&request, &peer, socket)?,
+            values::LOOKUP => self.on_lookup(&request, &peer, socket)?,
+            values::ANNOUNCE => self.on_announce(*request, peer, socket)?,
+            values::UNANNOUNCE => self.on_unannounce(&request, &peer, socket)?,
             x => todo!("{x}"),
         }
         Ok(())
@@ -418,7 +419,12 @@ impl DhtInner {
     // TODO maybe propogate an error here about bad user data instead of returning Ok(()).
     // Note that using ? in poll_next is valid but it propagates the error.
     #[instrument(skip_all, err)]
-    fn on_announce(&mut self, request: RequestMsgData, from_peer: Peer) -> Result<()> {
+    fn on_announce(
+        &mut self,
+        request: RequestMsgData,
+        from_peer: Peer,
+        socket: SocketId,
+    ) -> Result<()> {
         let RequestMsgData {
             token,
             target,
@@ -464,13 +470,19 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 .add(target, *ann.peer.public_key, encoded_peer.into());
         }
 
-        self.rpc.respond(&request, None, Some(vec![]), &from_peer)?;
+        self.rpc
+            .respond(&request, None, Some(vec![]), &from_peer, socket)?;
         Ok(())
     }
 
     /// Handle FIND_PEER query - return a single peer record from the router.
     /// Used when target == hash(publicKey) - for direct peer lookups.
-    fn on_find_peer(&self, request: &RequestMsgData, from_peer: &Peer) -> Result<()> {
+    fn on_find_peer(
+        &self,
+        request: &RequestMsgData,
+        from_peer: &Peer,
+        socket: SocketId,
+    ) -> Result<()> {
         let Some(target) = request.target else {
             return Err(Error::BadMsgFromPeer(
                 "Received FindPeer message without a 'target' field".into(),
@@ -480,12 +492,17 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
 
         let value = self.peer_router.get(&target).map(|e| e.record.clone());
 
-        self.rpc.respond(request, value, None, from_peer)?;
+        self.rpc.respond(request, value, None, from_peer, socket)?;
         Ok(())
     }
 
     /// Handle LOOKUP query - return up to 20 (MAX_RECORDS_PER_TOPIC) peer records for a topic.
-    fn on_lookup(&self, request: &RequestMsgData, from_peer: &Peer) -> Result<()> {
+    fn on_lookup(
+        &self,
+        request: &RequestMsgData,
+        from_peer: &Peer,
+        socket: SocketId,
+    ) -> Result<()> {
         let Some(target) = request.target else {
             return Err(Error::BadMsgFromPeer(
                 "Received Lookup message without a 'target' field".into(),
@@ -521,12 +538,17 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             Some(peers.to_encoded_bytes()?.to_vec())
         };
 
-        self.rpc.respond(request, value, None, from_peer)?;
+        self.rpc.respond(request, value, None, from_peer, socket)?;
         Ok(())
     }
 
     /// Handle UNANNOUNCE query - verify signature and remove peer record.
-    fn on_unannounce(&mut self, request: &RequestMsgData, from_peer: &Peer) -> Result<()> {
+    fn on_unannounce(
+        &mut self,
+        request: &RequestMsgData,
+        from_peer: &Peer,
+        socket: SocketId,
+    ) -> Result<()> {
         let RequestMsgData {
             token,
             target,
@@ -565,7 +587,8 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         }
         self.peer_records.remove(&target, &ann.peer.public_key);
 
-        self.rpc.respond(request, None, Some(vec![]), from_peer)?;
+        self.rpc
+            .respond(request, None, Some(vec![]), from_peer, socket)?;
         Ok(())
     }
 
@@ -576,12 +599,13 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         request: &RequestMsgData,
         from_peer: &Peer,
         php: PeerHandshakePayload,
+        socket: SocketId,
     ) -> Result<()> {
         match php.mode {
             HandshakeSteps::FromClient => {
                 // TODO: Forward as FROM_RELAY to relay address
                 // (Implement later - not in this PR)
-                self.on_peer_handshake_as_relay_from_client(request, from_peer, php)
+                self.on_peer_handshake_as_relay_from_client(request, from_peer, php, socket)
             }
             HandshakeSteps::FromRelay => {
                 // TODO: Forward as FROM_SECOND_RELAY
@@ -589,7 +613,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 todo!("relay FROM_RELAY")
             }
             HandshakeSteps::FromServer => {
-                self.on_peer_handshake_as_relay_from_server(request, from_peer, php)
+                self.on_peer_handshake_as_relay_from_server(request, from_peer, php, socket)
             }
             HandshakeSteps::FromSecondRelay => {
                 // (Implement later - not in this PR)
@@ -610,6 +634,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         request: &RequestMsgData,
         from_peer: &Peer,
         php: PeerHandshakePayload,
+        socket: SocketId,
     ) -> Result<()> {
         // Prefer explicit relay_address from payload; fall back to peer_router entry.
         let forward_to: SocketAddr = if let Some(addr) = php.relay_address {
@@ -621,7 +646,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             let Some(entry) = self.peer_router.get(&IdBytes(target)) else {
                 // No route known
                 // TODO this should respond with closer nodes
-                self.rpc.respond(request, None, None, from_peer)?;
+                self.rpc.respond(request, None, None, from_peer, socket)?;
                 return Ok(());
             };
             // Reply with relay of closer node
@@ -643,8 +668,12 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
 
         // Forwarded once, as JS does. Tracking it as our own request would resend it every
         // second, and each resend would reach the server as a new handshake.
-        self.rpc
-            .relay(request, relay_payload.to_vec(), &Peer::from(forward_to));
+        self.rpc.relay(
+            request,
+            relay_payload.to_vec(),
+            &Peer::from(forward_to),
+            socket,
+        );
         Ok(())
     }
     fn on_peer_handshake_as_relay_from_server(
@@ -652,6 +681,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         request: &RequestMsgData,
         from_peer: &Peer,
         php: PeerHandshakePayload,
+        socket: SocketId,
     ) -> Result<()> {
         let peer_address = php
             .peer_address
@@ -673,12 +703,18 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             Some(reply_payload.into()),
             Some(vec![]),                    // No closer nodes
             &Peer::new(peer_address.into()), // Client's address
+            socket,
         )?;
 
         Ok(())
     }
 
-    pub fn on_peer_handshake(&mut self, request: &RequestMsgData, from_peer: &Peer) -> Result<()> {
+    pub fn on_peer_handshake(
+        &mut self,
+        request: &RequestMsgData,
+        from_peer: &Peer,
+        socket: SocketId,
+    ) -> Result<()> {
         let Some(target) = request.target else {
             return Err(Error::PeerHandshakeFailed("missing target".into()));
         };
@@ -691,7 +727,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
 
         let Some((keypair, tx)) = self.listening_keypairs.get(&IdBytes(target)) else {
             info!("Relay RX PEER_HANDSHAKE mode = {:?}", php.mode);
-            return self.on_peer_handshake_as_relay(request, from_peer, php);
+            return self.on_peer_handshake_as_relay(request, from_peer, php, socket);
         };
         info!("Server RX PEER_HANDSHAKE mode = {:?}", php.mode);
         let tx = tx.clone();
@@ -701,7 +737,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         if let Some(answered) = self.answered_handshakes.get(&php.noise) {
             debug!(mode = ?php.mode, "PEER_HANDSHAKE resent, replying again without a new connection");
             let reply_noise = answered.reply_noise.clone();
-            self.send_handshake_reply(request, from_peer, &php, reply_noise)?;
+            self.send_handshake_reply(request, from_peer, &php, reply_noise, socket)?;
             return Ok(());
         }
 
@@ -786,7 +822,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             "server: new connection for PEER_HANDSHAKE"
         );
         let connection = self.new_connection(destination, hs, udx_local_id, udx_remote_id)?;
-        let flushed = self.send_handshake_reply(request, from_peer, &php, noise.clone())?;
+        let flushed = self.send_handshake_reply(request, from_peer, &php, noise.clone(), socket)?;
         // Handed to the listener once the reply has been sent.
         self.pending_connections.push(PendingConnection {
             flushed,
@@ -811,6 +847,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         from_peer: &Peer,
         php: &PeerHandshakePayload,
         reply_noise: Vec<u8>,
+        socket: SocketId,
     ) -> Result<oneshot::Receiver<()>> {
         match php.mode {
             HandshakeSteps::FromClient => {
@@ -824,6 +861,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                     Some(reply.into()),
                     Some(vec![]),
                     &Peer::new(from_peer.addr),
+                    socket,
                 )?)
             }
             HandshakeSteps::FromRelay => {
@@ -833,7 +871,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                     .noise(reply_noise)
                     .build()?
                     .to_encoded_bytes()?;
-                Ok(self.rpc.relay(request, reply.to_vec(), from_peer))
+                Ok(self.rpc.relay(request, reply.to_vec(), from_peer, socket))
             }
             other => Err(Error::PeerHandshakeFailed(format!(
                 "a server can't answer a handshake in mode {other:?}"
@@ -1644,8 +1682,8 @@ mod test {
         let (_socket, client) = client_socket();
         let handshake = client_handshake(&server, &keypair.public)?;
 
-        server.on_peer_handshake(&handshake, &client)?;
-        server.on_peer_handshake(&handshake, &client)?;
+        server.on_peer_handshake(&handshake, &client, SocketId::MAIN)?;
+        server.on_peer_handshake(&handshake, &client, SocketId::MAIN)?;
 
         assert_eq!(server.pending_connections.len(), 1);
         assert_eq!(server.answered_handshakes.len(), 1);
@@ -1657,8 +1695,16 @@ mod test {
         let (mut server, keypair, _connections) = server().await?;
         let (_socket, client) = client_socket();
 
-        server.on_peer_handshake(&client_handshake(&server, &keypair.public)?, &client)?;
-        server.on_peer_handshake(&client_handshake(&server, &keypair.public)?, &client)?;
+        server.on_peer_handshake(
+            &client_handshake(&server, &keypair.public)?,
+            &client,
+            SocketId::MAIN,
+        )?;
+        server.on_peer_handshake(
+            &client_handshake(&server, &keypair.public)?,
+            &client,
+            SocketId::MAIN,
+        )?;
 
         assert_eq!(server.pending_connections.len(), 2);
         assert_eq!(server.answered_handshakes.len(), 2);
@@ -1670,14 +1716,18 @@ mod test {
         let (mut server, keypair, _connections) = server().await?;
         let (_socket, client) = client_socket();
         let old = client_handshake(&server, &keypair.public)?;
-        server.on_peer_handshake(&old, &client)?;
+        server.on_peer_handshake(&old, &client, SocketId::MAIN)?;
         for answered in server.answered_handshakes.values_mut() {
             answered.answered_at = Instant::now()
                 .checked_sub(ANSWERED_HANDSHAKE_KEPT_FOR + Duration::from_secs(1))
                 .expect("the clock is past the keep time");
         }
 
-        server.on_peer_handshake(&client_handshake(&server, &keypair.public)?, &client)?;
+        server.on_peer_handshake(
+            &client_handshake(&server, &keypair.public)?,
+            &client,
+            SocketId::MAIN,
+        )?;
 
         assert_eq!(
             server.answered_handshakes.len(),
@@ -1685,7 +1735,7 @@ mod test {
             "only the new one is kept"
         );
         // Resent after being forgotten, it is treated as new.
-        server.on_peer_handshake(&old, &client)?;
+        server.on_peer_handshake(&old, &client, SocketId::MAIN)?;
         assert_eq!(server.pending_connections.len(), 3);
         Ok(())
     }
@@ -1700,7 +1750,7 @@ mod test {
         handshake.value = Some(payload.to_encoded_bytes()?.to_vec());
 
         assert!(matches!(
-            server.on_peer_handshake(&handshake, &client),
+            server.on_peer_handshake(&handshake, &client, SocketId::MAIN),
             Err(Error::PeerHandshakeFailed(_))
         ));
         assert!(server.pending_connections.is_empty());

@@ -59,6 +59,67 @@ and neither can make itself aimable, so hyperdht does not try.
 
 ## Remaining
 
+### Slice P: the socket pool (do first)
+
+Decided 2026-12-01: build the pool before any punching, even though Consistent + Consistent
+could get by on the main DHT socket. JS punches from a fresh socket per connection, and
+switching to that later would mean a second round of API changes across `rpc` and `hdht`.
+
+**What a pooled socket has to do**, from `js/hyperdht/lib/socket-pool.js` and its callers:
+
+| Job | JS | Rust before this slice |
+|---|---|---|
+| Created on demand, bound like the main socket | `SocketPool.acquire` | One socket, from `DhtConfig::socket` |
+| Send rpc requests from itself: NAT-sampling pings, `PEER_HOLEPUNCH` | `session.ping(node, { socket })` (`nat.js:52`), `dht.request(.., { socket })` (`router.js:142`) | Every send goes out the main socket |
+| Send replies from itself: the server answers handshake and holepunch from the puncher's socket | `req.reply(.., { socket: reply.socket })` (`router.js:90, 183`) | `respond` / `relay` use the main socket |
+| Receive replies and match them by tid | `SocketRef._onmessage` → `dht.onmessage(socket, ..)` | Only the main socket is read |
+| Its traffic is *external*: it must not touch the routing table or our own address | `_addNodeFromNetwork(!external, ..)` (`rpc/index.js:468, 524`) | No such notion. A pooled socket's `to` must never reach the `NatSampler` that picks our node id |
+| Hand 1-byte datagrams to its owner | `onholepunchmessage` | They fail to decode and are logged as `InSocketErr` |
+| Host the UDX stream once a punch lands | `onconnect(ref.socket, ..)` | `new_connection` hardcodes `rpc.socket()` |
+| Close when nobody holds it | refcounted `release()` / `active()` | `UdxSocket` closes when its last clone drops |
+
+Left out on purpose: the 3s linger and `SocketRoutes`. Both serve only `reusableSocket`, which
+every Rust payload sends as `false`, and JS's own `acquire` never reuses a socket either.
+
+**Design.**
+
+- `rpc` gives sockets an identity, `SocketId`, with `SocketId::MAIN` for today's socket.
+  Incoming requests and responses record the socket they arrived on. `respond` and `relay`
+  take the socket to send from, and `OutRequestBuilder::socket` picks one for a request. The
+  socket travels beside the wire message, not inside `RequestMsgData`, which stays a pure
+  wire type.
+- `rpc` can attach and detach extra sockets. `IoHandler` polls all of them. Traffic on an
+  attached socket is external. A 1-byte datagram on one surfaces as
+  `RpcEvent::HolepunchDatagram { socket, from }`, and on the main socket it is dropped, as in
+  JS (`rpc/index.js:118`).
+- The pool lives in `hdht`, as in JS. `SocketPool::acquire() -> SocketRef`, a cloneable
+  handle. When the last clone drops it detaches from `rpc`, which drops `rpc`'s copy and
+  closes the socket. The puncher holds one clone and a `Connection` riding the socket holds
+  another: JS's refcount, done with `Drop`.
+- Sockets come from a factory on `DhtConfig`, defaulting to binding `0.0.0.0:0`. A `tapnat`
+  test passes a closure over `Network::bind_behind(nat, ..)`, which is what makes the pool
+  testable at all.
+- Connections take their socket explicitly rather than reaching for `rpc.socket()`.
+
+**Sub-slices.**
+
+| # | What | Test |
+|---|---|---|
+| P1 | `SocketId` on every message in and out of `rpc`. Only `MAIN` is nameable, so no behaviour changes | The existing suite, unchanged |
+| P2 | Attach / detach, polling every socket, the external rule, `OutRequestBuilder::socket` | A ping from an attached socket is answered there. Negative control: routing table and node id untouched. Detach closes the socket |
+| P3 | 1-byte datagrams become `HolepunchDatagram` on attached sockets, dropped on the main one | One datagram to each kind of socket |
+| P4 | `SocketPool`, `SocketRef`, the factory, connections taking a `SocketRef` | A socket stays open while any clone lives and closes after the last |
+| P5 | Sample a pooled socket's NAT: the `autoSample` half of `nat.js` slice A left out | On `tapnat`: `Consistent` behind a port-restricted cone, `Random` behind a symmetric NAT, main socket's id unchanged in both |
+
+P5 is the milestone. It exercises every job above except hosting a stream, and it is the
+first real consumer of `src/nat.rs`, whose `#![allow(dead_code)]` can then come off.
+
+**Known in advance.** Each udx socket spawns its own driver task
+(`async-udx/src/socket.rs:94`), which predates this work but becomes more visible once the
+random case opens 256 sockets. And whether a `UdxStream` holds a clone of its `UdxSocket` is
+unverified; check before P4, since it decides whether the "connection holds a `SocketRef`"
+rule is essential or belt and braces.
+
 ### Slice C: the relay path
 
 Replace the `todo!()` at `src/adht.rs:407`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
@@ -100,7 +161,7 @@ only `generic_hash_batch` (`src/crypto.rs:152`), which passes a null key to
 
 ### Slice E: the puncher, case Consistent + Consistent
 
-The first strategy that actually punches, and the cheapest: one socket, no pool, no birthday
+The first strategy that actually punches, and the cheapest: one pooled socket, no birthday
 logic. `_consistentProbe` (`holepuncher.js:215`) is a loop that sends at each candidate
 address, retrying unverified ones every fourth tick, up to 10 tries a second apart.
 
@@ -116,9 +177,9 @@ Also needs the classifier wired to real sampling, which is the `autoSample` half
 out, and `NoisePayload.firewall` to stop being hardcoded `Firewall::Open` at `src/adht.rs:716`,
 `:983` and `:1604` and `src/next_router.rs:115`.
 
-### Slice F: the socket pool, then cases Consistent + Random both ways
+### Slice F: cases Consistent + Random both ways
 
-`socket-pool.js`. 256 sockets is `sqrt(65536)`, the birthday square root. The probe budget is
+Builds on slice P's pool. 256 sockets is `sqrt(65536)`, the birthday square root. The probe budget is
 what buys the reliability: `randomPort()` draws from 64536 candidates, so 1750 probes at 20ms
 gives about 99.9%, with a median first hit around 3.5 seconds.
 

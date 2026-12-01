@@ -704,6 +704,7 @@ mod closest_replies_test {
             },
             peer,
             query_id: None,
+            socket: crate::SocketId::MAIN,
         })
     }
 

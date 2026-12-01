@@ -108,7 +108,7 @@ async fn responders_to_one_query(querier: &Rpc) -> Result<HashSet<SocketAddr>> {
 async fn serve(mut rpc: Rpc) {
     while let Some(event) = rpc.next().await {
         if let RpcEvent::CustomRequest(request) = event {
-            let _ = rpc.respond(&request.request, None, None, &request.peer);
+            let _ = rpc.respond(&request.request, None, None, &request.peer, request.socket);
         }
     }
 }

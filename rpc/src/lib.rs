@@ -27,7 +27,7 @@ mod util;
 pub use crate::{
     cenc::{generic_hash, id_from_address},
     commit::Commit,
-    io::{InResponse, OutRequestBuilder},
+    io::{InResponse, OutRequestBuilder, SocketId},
     message::{ReplyMsgData, RequestMsgData, RequestMsgDataInner},
     periodic_job::PeriodicJob,
     query::{ClosestPeersIterConfig, CommandQuery, CommandQueryResponse, QueryId, QueryResult},
@@ -470,13 +470,20 @@ impl Rpc {
     }
     /// Forward `request` to `to` with a new `value`, as JS dht-rpc's `req.relay` does. Sent once
     /// and never resent. See [`IoHandler::relay`](io::IoHandler::relay).
+    ///
+    /// `socket` is the socket to send from: normally the one the request arrived on.
     pub fn relay(
         &self,
         request: &RequestMsgData,
         value: Vec<u8>,
         to: &Peer,
+        socket: SocketId,
     ) -> tokio::sync::oneshot::Receiver<()> {
-        self.inner.lock().unwrap().io.relay(request, value, to)
+        self.inner
+            .lock()
+            .unwrap()
+            .io
+            .relay(request, value, to, socket)
     }
     /// Reply to a request.
     ///
@@ -486,12 +493,17 @@ impl Rpc {
     /// wants and what JS dht-rpc's `req.reply()` does. Pass `Some` to say exactly who to
     /// name - `Some(vec![])` for none at all, which suits a reply that isn't part of a
     /// query walk.
+    ///
+    /// `socket` is the socket to send from. JS replies from the socket the request arrived on
+    /// unless told otherwise, so pass [`CustomCommandRequest::socket`] unless there is a reason
+    /// not to.
     pub fn respond(
         &self,
         request: &RequestMsgData,
         value: Option<Vec<u8>>,
         closer_nodes: Option<Vec<Peer>>,
         peer: &Peer,
+        socket: SocketId,
     ) -> crate::Result<tokio::sync::oneshot::Receiver<()>> {
         let mut inner = self.inner.lock().unwrap();
         let closer_nodes = match (closer_nodes, request.target) {
@@ -500,7 +512,9 @@ impl Rpc {
             // Nothing to be closer to.
             (None, None) => vec![],
         };
-        inner.io.response(request, value, closer_nodes, peer)
+        inner
+            .io
+            .response(request, value, closer_nodes, peer, socket)
     }
 
     pub async fn ping(&self, peer: Peer) -> Result<Arc<InResponse>> {
@@ -1171,8 +1185,12 @@ impl RpcInner {
         match event {
             IoHandlerEvent::OutResponse { .. } => {}
             IoHandlerEvent::OutSocketErr { .. } => {}
-            IoHandlerEvent::InRequest { message, peer } => {
-                return self.on_request(message, peer);
+            IoHandlerEvent::InRequest {
+                message,
+                peer,
+                socket,
+            } => {
+                return self.on_request(message, peer, socket);
             }
             IoHandlerEvent::InMessageErr { .. } => {}
             IoHandlerEvent::InSocketErr { .. } => {}
@@ -1268,23 +1286,29 @@ impl RpcInner {
     /// Handle an incoming request.
     ///
     /// Eventually send a response.
-    fn on_request(&mut self, request: RequestMsgData, peer: Peer) -> Result<Option<RpcEvent>> {
+    fn on_request(
+        &mut self,
+        request: RequestMsgData,
+        peer: Peer,
+        socket: SocketId,
+    ) -> Result<Option<RpcEvent>> {
         if let Some(id) = validate_id(&request.id, &peer) {
             self.add_node(id, peer.clone(), None, Some(SocketAddr::from(&request.to)));
         }
 
         match request.command {
             Command::Internal(cmd) => match cmd {
-                InternalCommand::Ping => self.on_ping(&request, &peer),
-                InternalCommand::FindNode => self.on_find_node(&request, &peer),
-                InternalCommand::PingNat => self.on_ping_nat(&request, peer),
-                InternalCommand::DownHint => self.on_down_hint(&request, peer),
+                InternalCommand::Ping => self.on_ping(&request, &peer, socket),
+                InternalCommand::FindNode => self.on_find_node(&request, &peer, socket),
+                InternalCommand::PingNat => self.on_ping_nat(&request, peer, socket),
+                InternalCommand::DownHint => self.on_down_hint(&request, peer, socket),
             },
             Command::External(command) => {
                 return Ok(Some(RpcEvent::CustomRequest(CustomCommandRequest {
                     request: Box::new(request),
                     peer,
                     command,
+                    socket,
                 })));
             }
         }
@@ -1339,7 +1363,7 @@ impl RpcInner {
         }
     }
     pub fn reply_command(&mut self, resp: CommandQueryResponse) {
-        self.io.reply(resp.msg)
+        self.io.reply(resp.msg, SocketId::MAIN)
     }
 
     #[expect(unused)] // TODO FIXME
@@ -1365,11 +1389,16 @@ impl RpcInner {
             error,
             value,
         };
-        self.io.reply(msg)
+        self.io.reply(msg, SocketId::MAIN)
     }
 
     /// Handle a ping request
-    fn on_ping(&mut self, msg: &RequestMsgData, peer: &Peer /* peer who sent ping */) {
+    fn on_ping(
+        &mut self,
+        msg: &RequestMsgData,
+        peer: &Peer, /* peer who sent ping */
+        socket: SocketId,
+    ) {
         let msg = ReplyMsgData {
             tid: msg.tid,
             to: peer.clone(),
@@ -1379,13 +1408,13 @@ impl RpcInner {
             error: 0,
             value: None,
         };
-        self.io.reply(msg)
+        self.io.reply(msg, socket)
     }
 
     /// Handle an incoming find peers request.
     ///
     /// Reply only if the remote provided a target to get the closest nodes for.
-    fn on_find_node(&mut self, request: &RequestMsgData, peer: &Peer) {
+    fn on_find_node(&mut self, request: &RequestMsgData, peer: &Peer, socket: SocketId) {
         // TODO same as 582
         let closer_nodes: Vec<Peer> = match request.target {
             Some(t) => self.closer_nodes(IdBytes::from(t), usize::from(K_VALUE)),
@@ -1395,15 +1424,18 @@ impl RpcInner {
                 return;
             }
         };
-        self.io.reply(ReplyMsgData {
-            tid: request.tid,
-            to: peer.clone(),
-            id: (!self.is_ephemeral()).then(|| self.id.get().0),
-            token: self.io.token(peer, 1).ok(),
-            closer_nodes,
-            error: 0,
-            value: None,
-        });
+        self.io.reply(
+            ReplyMsgData {
+                tid: request.tid,
+                to: peer.clone(),
+                id: (!self.is_ephemeral()).then(|| self.id.get().0),
+                token: self.io.token(peer, 1).ok(),
+                closer_nodes,
+                error: 0,
+                value: None,
+            },
+            socket,
+        );
     }
 
     /// Get the `num` closest nodes in the bucket.
@@ -1415,7 +1447,7 @@ impl RpcInner {
             .collect::<Vec<_>>()
         //PeersEncoding::encode(&nodes)
     }
-    fn on_down_hint(&mut self, request: &RequestMsgData, peer: Peer) {
+    fn on_down_hint(&mut self, request: &RequestMsgData, peer: Peer, socket: SocketId) {
         match &request.value {
             None => {
                 // TODO emit an event about this
@@ -1477,20 +1509,23 @@ impl RpcInner {
                     let (_, tid) = self.ping(&Peer::from(node_addr));
                     self.down_hints_in_progress.push((tid, key, last_seen));
                 }
-                self.io.reply(ReplyMsgData {
-                    tid: request.tid,
-                    token: self.io.token(&peer, 1).ok(),
-                    to: peer,
-                    id: (!self.is_ephemeral()).then(|| self.id.get().0),
-                    closer_nodes: vec![],
-                    error: 0,
-                    value: None,
-                })
+                self.io.reply(
+                    ReplyMsgData {
+                        tid: request.tid,
+                        token: self.io.token(&peer, 1).ok(),
+                        to: peer,
+                        id: (!self.is_ephemeral()).then(|| self.id.get().0),
+                        closer_nodes: vec![],
+                        error: 0,
+                        value: None,
+                    },
+                    socket,
+                )
             }
         };
     }
 
-    fn on_ping_nat(&mut self, request: &RequestMsgData, mut peer: Peer) {
+    fn on_ping_nat(&mut self, request: &RequestMsgData, mut peer: Peer, socket: SocketId) {
         let port = match &request.value {
             Some(port_buf) => {
                 if port_buf.len() < 2 {
@@ -1513,15 +1548,18 @@ impl RpcInner {
         };
         peer.addr.set_port(port);
         let token = self.io.token(&peer, 1).ok();
-        self.io.reply(ReplyMsgData {
-            tid: request.tid,
-            to: peer,
-            id: (!self.is_ephemeral()).then(|| self.id.get().0),
-            token,
-            closer_nodes: vec![],
-            error: 0,
-            value: None,
-        });
+        self.io.reply(
+            ReplyMsgData {
+                tid: request.tid,
+                to: peer,
+                id: (!self.is_ephemeral()).then(|| self.id.get().0),
+                token,
+                closer_nodes: vec![],
+                error: 0,
+                value: None,
+            },
+            socket,
+        );
     }
     /// Handle a response for our Ping command
     fn on_pong(&mut self, msg: &ReplyMsgData, peer: Peer) {
@@ -1771,6 +1809,8 @@ pub struct CustomCommandRequest {
     /// Peer that sent th erequest
     pub peer: Peer, // maybe peerid? or SocketAddr
     pub command: ExternalCommand,
+    /// The socket the request arrived on. Reply from it unless there is a reason not to.
+    pub socket: SocketId,
 }
 
 #[derive(Debug)]

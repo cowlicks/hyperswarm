@@ -38,6 +38,23 @@ const MAX_REQUEST_SENDS: u32 = 3;
 
 pub type Tid = u16;
 
+/// Which of this node's sockets a message arrived on, or is to leave from.
+///
+/// [`SocketId::MAIN`] is the socket the node was created with: the one its id is the hash of,
+/// and the one the rest of the DHT knows it by. Other sockets exist so a single connection can
+/// talk from an address of its own, which is what holepunching needs. JS dht-rpc does the same
+/// by passing a socket in a request's or reply's options (`opts.socket`), and a reply goes back
+/// out the socket its request came in on unless told otherwise.
+///
+/// Only [`SocketId::MAIN`] can be named for now. Nothing outside this crate can construct any
+/// other, so nothing can address a socket that does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SocketId(u32);
+
+impl SocketId {
+    pub const MAIN: SocketId = SocketId(0);
+}
+
 /// TODO hide secrets in fmt::Debug
 #[derive(Debug)]
 pub struct Secrets {
@@ -94,6 +111,9 @@ pub struct InResponse {
     /// [`Peer`] who sent the response
     pub peer: Peer,
     pub query_id: Option<QueryId>,
+    /// The socket the response arrived on. The response's `to` is the address the responder
+    /// saw *this* socket at, so it says nothing about any other socket's address.
+    pub socket: SocketId,
 }
 
 impl InResponse {
@@ -113,12 +133,14 @@ impl InResponse {
         response: ReplyMsgData,
         peer: Peer,
         query_id: Option<QueryId>,
+        socket: SocketId,
     ) -> Self {
         Self {
             request,
             response,
             peer,
             query_id,
+            socket,
         }
     }
 }
@@ -133,6 +155,7 @@ pub struct OutRequestBuilder {
     token: Option<[u8; 32]>,
     target: Option<IdBytes>,
     value: Option<Vec<u8>>,
+    socket: SocketId,
 }
 
 macro_rules! setter {
@@ -154,10 +177,16 @@ impl OutRequestBuilder {
             target: None,
             value: None,
             id: None,
+            socket: SocketId::MAIN,
         }
     }
     pub fn peer(mut self, peer: Peer) -> Self {
         self.peer = peer;
+        self
+    }
+    /// Send from `socket` rather than [`SocketId::MAIN`]. The reply is expected back on it.
+    pub fn socket(mut self, socket: SocketId) -> Self {
+        self.socket = socket;
         self
     }
     setter!(tid, u16);
@@ -208,6 +237,8 @@ struct InflightRequest {
     times_sent: u32,
     // Identifier for the query this request is used with
     query_id: Option<QueryId>,
+    /// Where it was sent from, so a resend leaves from the same place.
+    socket: SocketId,
 }
 
 #[derive(Debug)]
@@ -215,10 +246,10 @@ pub struct IoHandler {
     id: Observer<IdBytes>,
     ephemeral: bool,
     message_stream: MessageDataStream,
-    /// Messages to send
-    pending_send: VecDeque<OutMessage>,
+    /// Messages to send, and the socket each leaves from
+    pending_send: VecDeque<(SocketId, OutMessage)>,
     /// Current message
-    pending_flush: Option<OutMessage>,
+    pending_flush: Option<(SocketId, OutMessage)>,
     /// Sent requests we currently wait for a response
     pending_recv: FnvHashMap<Tid, InflightRequest>,
     secrets: Secrets,
@@ -286,8 +317,9 @@ impl IoHandler {
         self.tid.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn enqueue_reply(&mut self, msg: ReplyMsgData, tx: Option<Sender<()>>) {
-        self.pending_send.push_back(OutMessage::Reply((tx, msg)));
+    pub fn enqueue_reply(&mut self, msg: ReplyMsgData, tx: Option<Sender<()>>, socket: SocketId) {
+        self.pending_send
+            .push_back((socket, OutMessage::Reply((tx, msg))));
         self.maybe_wake();
     }
 
@@ -302,6 +334,7 @@ impl IoHandler {
             target,
             value,
             id,
+            socket,
         }: OutRequestBuilder,
     ) -> QueryAndTid {
         let id = id.or_else(|| (!self.ephemeral).then(|| self.id().0));
@@ -318,6 +351,7 @@ impl IoHandler {
                 value,
             },
             None,
+            socket,
         ));
         (query_id, tid)
     }
@@ -345,12 +379,22 @@ impl IoHandler {
                 value,
             },
             None,
+            SocketId::MAIN,
         ));
         (query_id, tid)
     }
 
-    pub fn enqueue_request(&mut self, msg: (Option<QueryId>, RequestMsgData, Option<Sender<()>>)) {
-        self.pending_send.push_back(OutMessage::Request(msg));
+    pub fn enqueue_request(
+        &mut self,
+        (query_id, message, sent_tx, socket): (
+            Option<QueryId>,
+            RequestMsgData,
+            Option<Sender<()>>,
+            SocketId,
+        ),
+    ) {
+        self.pending_send
+            .push_back((socket, OutMessage::Request((query_id, message, sent_tx))));
         self.maybe_wake();
     }
     pub fn error(
@@ -360,6 +404,7 @@ impl IoHandler {
         value: Option<Vec<u8>>,
         closer_nodes: Option<Vec<Peer>>,
         peer: &Peer,
+        socket: SocketId,
     ) -> crate::Result<()> {
         let id = (!self.ephemeral).then(|| self.id().0);
         let token = Some(self.token(peer, 1)?);
@@ -375,6 +420,7 @@ impl IoHandler {
                 value,
             },
             None,
+            socket,
         );
         Ok(())
     }
@@ -383,7 +429,13 @@ impl IoHandler {
     /// the request's tid, command and target, so the eventual reply matches the original sender's
     /// request. It is sent once and not tracked: nothing here waits for a reply to it, so it is
     /// never resent or timed out. The receiver fires once it has been sent.
-    pub fn relay(&mut self, request: &RequestMsgData, value: Vec<u8>, to: &Peer) -> Receiver<()> {
+    pub fn relay(
+        &mut self,
+        request: &RequestMsgData,
+        value: Vec<u8>,
+        to: &Peer,
+        socket: SocketId,
+    ) -> Receiver<()> {
         let (tx, rx) = oneshot::channel();
         let forwarded = RequestMsgData {
             tid: request.tid,
@@ -395,18 +447,17 @@ impl IoHandler {
             value: Some(value),
         };
         self.pending_send
-            .push_back(OutMessage::Relay((forwarded, Some(tx))));
+            .push_back((socket, OutMessage::Relay((forwarded, Some(tx)))));
         self.maybe_wake();
         rx
     }
 
-    pub fn reply(&mut self, mut msg: ReplyMsgData) {
+    pub fn reply(&mut self, mut msg: ReplyMsgData, socket: SocketId) {
         if msg.token.is_none() {
             msg.token = self.token(&msg.to, 1).ok();
         }
-        self.enqueue_reply(msg, None)
+        self.enqueue_reply(msg, None, socket)
     }
-
 
     /// Send `closer_nodes` verbatim. Working out what belongs in it is
     /// [`crate::Rpc::respond`]'s job - the routing table lives a layer up from here.
@@ -416,6 +467,7 @@ impl IoHandler {
         value: Option<Vec<u8>>,
         closer_nodes: Vec<Peer>,
         peer: &Peer,
+        socket: SocketId,
     ) -> crate::Result<Receiver<()>> {
         let id = (!self.ephemeral).then(|| self.id().0);
         let token = Some(self.token(peer, 1)?);
@@ -431,17 +483,19 @@ impl IoHandler {
                 value,
             },
             Some(tx),
+            socket,
         );
         Ok(rx)
     }
 
-    fn on_response(&mut self, recv: ReplyMsgData, peer: Peer) -> IoHandlerEvent {
+    fn on_response(&mut self, recv: ReplyMsgData, peer: Peer, socket: SocketId) -> IoHandlerEvent {
         if let Some(req) = self.pending_recv.remove(&recv.tid) {
             return IoHandlerEvent::InResponse(Arc::new(InResponse::new(
                 Box::new(req.message),
                 recv,
                 peer,
                 req.query_id,
+                socket,
             )));
         }
         IoHandlerEvent::InResponseBadRequestId {
@@ -450,16 +504,20 @@ impl IoHandler {
         }
     }
     /// A new `Message` was read from the socket.
-    fn on_message(&mut self, msg: MsgData, rinfo: SocketAddr) -> IoHandlerEvent {
+    fn on_message(&mut self, msg: MsgData, rinfo: SocketAddr, socket: SocketId) -> IoHandlerEvent {
         let peer = Peer::from(&rinfo);
         match msg {
             MsgData::Request(req) => {
                 trace!(name=self.name(), tid = req.tid, command =% req.command, from =? peer.addr, "RX:Request");
-                IoHandlerEvent::InRequest { message: req, peer }
+                IoHandlerEvent::InRequest {
+                    message: req,
+                    peer,
+                    socket,
+                }
             }
             MsgData::Reply(rep) => {
                 trace!(name = self.name(), tid = rep.tid, from =? peer.addr, "RX:Reply");
-                self.on_response(rep, peer)
+                self.on_response(rep, peer, socket)
             }
         }
     }
@@ -484,9 +542,11 @@ impl IoHandler {
             self.pending_flush = Some(msg);
             return None;
         }
-        let (msg, is_resend) = match msg {
+        let (send_from, msg) = msg;
+        let (send_from, msg, is_resend) = match msg {
             OutMessage::Resend(tid) => match self.pending_recv.get(&tid) {
                 Some(req) => (
+                    req.socket,
                     OutMessage::Request((req.query_id, req.message.clone(), None)),
                     true,
                 ),
@@ -496,8 +556,13 @@ impl IoHandler {
                     return None;
                 }
             },
-            msg => (msg, false),
+            msg => (send_from, msg, false),
         };
+        debug_assert_eq!(
+            send_from,
+            SocketId::MAIN,
+            "only the main socket exists until sockets can be attached"
+        );
         let out = match &msg {
             OutMessage::Request((query_id, message, _tx)) => {
                 let tid = message.tid;
@@ -509,6 +574,7 @@ impl IoHandler {
                             last_sent: Instant::now(),
                             times_sent: 1,
                             query_id: *query_id,
+                            socket: send_from,
                         },
                     );
                 }
@@ -565,7 +631,8 @@ impl IoHandler {
             }
             req.times_sent += 1;
             req.last_sent = now;
-            self.pending_send.push_back(OutMessage::Resend(*tid));
+            self.pending_send
+                .push_back((req.socket, OutMessage::Resend(*tid)));
             let deadline = now + REQUEST_RESEND_INTERVAL;
             next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
         }
@@ -628,7 +695,7 @@ impl Stream for IoHandler {
         // read from socket
         match Stream::poll_next(Pin::new(&mut pin.message_stream), cx) {
             Poll::Ready(Some(Ok((msg, rinfo)))) => {
-                let out = pin.on_message(msg, rinfo);
+                let out = pin.on_message(msg, rinfo, SocketId::MAIN);
                 cx.waker().wake_by_ref();
                 return Poll::Ready(Some(out));
             }
@@ -658,7 +725,12 @@ pub enum IoHandlerEvent {
     /// A Response to a Query Message was recieved
     InResponse(Arc<InResponse>),
     /// A Request was receieved
-    InRequest { message: RequestMsgData, peer: Peer },
+    InRequest {
+        message: RequestMsgData,
+        peer: Peer,
+        /// The socket it arrived on, which is where a reply goes by default.
+        socket: SocketId,
+    },
     /// Error while sending a message
     OutSocketErr { err: crate::Error },
     /// A request was sent [`MAX_REQUEST_SENDS`] times without a reply
@@ -753,7 +825,7 @@ mod test {
             value: None,
         };
         let query_id = Some(QueryId(42));
-        a.enqueue_request((query_id, msg.clone(), None));
+        a.enqueue_request((query_id, msg.clone(), None, SocketId::MAIN));
         a.next().await;
         let IoHandlerEvent::InRequest { message: res, .. } = b.next().await.unwrap() else {
             panic!()
@@ -783,9 +855,12 @@ mod test {
             &from_client,
             b"forwarded".to_vec(),
             &Peer::from(&destination.local_addr()?),
+            SocketId::MAIN,
         );
         relay.next().await;
-        flushed.await.expect("relay reports when the message was sent");
+        flushed
+            .await
+            .expect("relay reports when the message was sent");
 
         let IoHandlerEvent::InRequest { message, .. } = destination.next().await.unwrap() else {
             panic!("the destination should receive the relayed request");
@@ -794,7 +869,10 @@ mod test {
         assert_eq!(message.command, from_client.command);
         assert_eq!(message.target, from_client.target);
         assert_eq!(message.value.as_deref(), Some(&b"forwarded"[..]));
-        assert_eq!(message.token, None, "the client's token is not ours to forward");
+        assert_eq!(
+            message.token, None,
+            "the client's token is not ours to forward"
+        );
         assert_eq!(message.id, (!relay.is_ephemeral()).then(|| relay.id().0));
         assert!(
             relay.pending_recv.is_empty(),
