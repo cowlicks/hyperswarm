@@ -4,7 +4,7 @@ Living record. Update it as slices land.
 
 ## Goal
 
-Replace `values::PEER_HOLEPUNCH => todo!()` (`src/adht.rs:369`) with a working UDP
+Replace `values::PEER_HOLEPUNCH => todo!()` (`src/adht.rs:407`) with a working UDP
 holepuncher, so two peers that are both behind NATs can reach each other directly instead of
 failing or relaying forever.
 
@@ -61,7 +61,7 @@ and neither can make itself aimable, so hyperdht does not try.
 
 ### Slice C: the relay path
 
-Replace the `todo!()` at `src/adht.rs:369`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
+Replace the `todo!()` at `src/adht.rs:407`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
 has three cases and a node plays a different role in each:
 
 - `FromClient`, as **relay**: forward to `peerAddress` or the routed relay, as `FromRelay`.
@@ -70,7 +70,7 @@ has three cases and a node plays a different role in each:
 - `FromServer`, as **relay**: reply to `peerAddress` as `Reply`.
 
 The two relay-role cases are pure routing with no decryption and no per-connection state, and
-they are near-clones of the existing `on_peer_handshake_as_relay` (`src/adht.rs:536`).
+they are near-clones of the existing `on_peer_handshake_as_relay` (`src/adht.rs:574`).
 
 Needs: `Holepunch`'s fields opened up, since they are private with no builder, the way
 `PeerHandshakePayload` already is.
@@ -93,9 +93,10 @@ readable by the two peers and not by the relays carrying it.
   saw traffic from a given host rather than being told about it.
 
 De-risked: `Connection::handshake_hash()` already exists
-(`src/next_router/connection.rs:225`) and `namespace::PEER_HOLEPUNCH` is already defined
-(`src/crypto.rs:147`), so the secret is derivable today. The one gap is that `crypto.rs` has
-`generic_hash` and `generic_hash_batch` but no *keyed* variant, which both derivations need.
+(`src/next_router/connection.rs:233`) and `namespace::PEER_HOLEPUNCH` is already defined
+(`src/crypto.rs:148`), so the secret is derivable today. The one gap is that `crypto.rs` has
+only `generic_hash_batch` (`src/crypto.rs:152`), which passes a null key to
+`crypto_generichash_init`, and no *keyed* variant, which both derivations need.
 
 ### Slice E: the puncher, case Consistent + Consistent
 
@@ -112,8 +113,8 @@ from the JS source and it wants deciding before any of the four cases is written
 four sit inside it.
 
 Also needs the classifier wired to real sampling, which is the `autoSample` half slice A left
-out, and `NoisePayload.firewall` to stop being hardcoded `Firewall::Open` at `src/adht.rs:669`
-and `:930` and `src/next_router.rs:115`.
+out, and `NoisePayload.firewall` to stop being hardcoded `Firewall::Open` at `src/adht.rs:716`,
+`:983` and `:1604` and `src/next_router.rs:115`.
 
 ### Slice F: the socket pool, then cases Consistent + Random both ways
 
@@ -183,9 +184,12 @@ ones, 35s budgets, and hyperdht's ~20s random punch interval. Tests that wait th
 useless.
 
 Virtual time via `tokio::time` auto-advance is the obvious answer and is **blocked**:
-`rpc/src/stream.rs:83` busy-loops, calling `cx.waker().wake_by_ref()` on `Pending` rather
-than parking, with its own `TODO RMME this is a sad busy loop`. Auto-advance only fires when
-the runtime goes idle, so nothing advances while that loop runs. Tracked in `../../TODO.md`.
+the in-flight request future in `rpc/src/lib.rs:668` checks its timeout by calling
+`cx.waker().wake_by_ref()` on `Pending` rather than parking until a deadline (its own
+`TODO basically a busy loop`). Auto-advance only fires when the runtime goes idle, so nothing
+advances while any request is outstanding. The original blocker, `MessageDataStream`'s busy
+loop in `rpc/src/stream.rs`, was removed in `5aa9e03`; this is the one left. Not yet verified
+by actually trying auto-advance under `tapnat`.
 
 **Do not wait for it.** Make every interval and budget injectable, defaulting to the JS
 values. Then most tests shrink them to milliseconds and run in real time, and the intervals
