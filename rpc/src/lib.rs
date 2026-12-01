@@ -87,8 +87,6 @@ use self::{
 };
 pub use crate::io::Tid;
 
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
-
 /// The publicly available hyperswarm DHT addresses
 pub const DEFAULT_BOOTSTRAP: [&str; 3] = [
     "node1.hyperdht.org:49737",
@@ -267,35 +265,60 @@ pub(crate) type QueryAndTid = (Option<QueryId>, Tid);
 ///
 /// A node is normally polled from more than one place at once: its own queries and
 /// requests each drive the state machine, and so does whoever consumes [`Rpc`] as a
-/// `Stream`. Only the poller that touched the socket last is registered with it, so an
-/// event has to wake all of them or it lands on a task that isn't the one waiting for it.
-#[derive(Debug, Default)]
-struct Wakers(Vec<Waker>);
+/// `Stream`. A socket or timer only remembers the waker it was last polled with, so it is
+/// polled with [`Wakers::fan_out`], which wakes all of them: otherwise a reply or a resend
+/// deadline could land on a task that has finished and never polls again, while the one
+/// actually waiting sleeps on.
+#[derive(Debug, Default, Clone)]
+struct Wakers(Arc<Mutex<Vec<Waker>>>);
 
 impl Wakers {
-    fn register(&mut self, waker: &Waker) {
-        if self.0.iter().any(|w| w.will_wake(waker)) {
+    fn register(&self, waker: &Waker) {
+        let mut wakers = self.0.lock().unwrap();
+        if wakers.iter().any(|w| w.will_wake(waker)) {
             return;
         }
-        self.0.push(waker.clone());
+        wakers.push(waker.clone());
     }
 
     /// A woken task re-registers the next time it polls, so waking drains the set.
-    fn wake_all(&mut self) {
-        for waker in self.0.drain(..) {
+    fn wake_all(&self) {
+        let wakers = std::mem::take(&mut *self.0.lock().unwrap());
+        for waker in wakers {
             waker.wake()
         }
     }
 
     /// Wake everyone but the caller, which is about to check for itself anyway. Waking it
     /// too would just schedule a poll that finds what this one already found.
-    fn wake_others(&mut self, current: &Waker) {
-        let (caller, others): (Vec<_>, Vec<_>) =
-            self.0.drain(..).partition(|w| w.will_wake(current));
-        self.0 = caller;
+    fn wake_others(&self, current: &Waker) {
+        let others = {
+            let mut wakers = self.0.lock().unwrap();
+            let (caller, others): (Vec<_>, Vec<_>) =
+                wakers.drain(..).partition(|w| w.will_wake(current));
+            *wakers = caller;
+            others
+        };
         for waker in others {
             waker.wake()
         }
+    }
+
+    /// A waker that wakes every registered poller.
+    fn fan_out(&self) -> Waker {
+        Waker::from(Arc::new(FanOut(self.clone())))
+    }
+}
+
+struct FanOut(Wakers);
+
+impl std::task::Wake for FanOut {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_all();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.wake_all();
     }
 }
 
@@ -321,8 +344,13 @@ pub struct RpcInner {
     bootstrap_nodes: Vec<SocketAddr>,
     bootstrapped: bool,
     down_hints_in_progress: Vec<(u16, IdBytes, Instant)>,
-    pending_requests: BTreeMap<Tid, Sender<Arc<InResponse>>>,
+    /// Where to report how each request awaited by a [`RpcDhtRequestFuture`] ended: its
+    /// reply, or the error it gave up with.
+    pending_requests: BTreeMap<Tid, Sender<Result<Arc<InResponse>>>>,
     wakers: Wakers,
+    /// [`Wakers::fan_out`] for `wakers`, made once.
+    #[builder(setter(skip))]
+    fan_out: Option<Waker>,
     /// Our own address, as the nodes we talk to report it back to us.
     nat: NatSampler,
     /// Whether this node may settle on an id once it knows its address. False when the
@@ -719,12 +747,14 @@ impl Future for BootstrapFuture {
 
 /// A future that polls RpcDht for events while waiting for a specific response.
 #[derive(Debug)]
+///
+/// It ends when the node hears back or gives up: a reply, [`Error::Timeout`] once the request
+/// has been sent as many times as it may be, or [`Error::RecvError`] if the socket it was
+/// sent from is detached first.
 pub struct RpcDhtRequestFuture {
     inner: Arc<Mutex<RpcInner>>,
     tid: Tid,
-    rx: Receiver<Arc<InResponse>>,
-    started_at: Instant,
-    timeout: Duration,
+    rx: Receiver<Result<Arc<InResponse>>>,
 }
 
 impl Future for RpcDhtRequestFuture {
@@ -739,36 +769,23 @@ impl Future for RpcDhtRequestFuture {
             Pin::new(&mut *inner).poll_engine(cx);
         }
 
+        // No timer of our own: the node times the request out and tells us, and its resend
+        // timer is what wakes us to let it.
         match Pin::new(&mut self.rx).poll(cx) {
-            Poll::Ready(Ok(response)) => {
-                cx.waker().wake_by_ref();
-                Poll::Ready(Ok(response))
-            }
+            Poll::Ready(Ok(outcome)) => Poll::Ready(outcome),
             Poll::Ready(Err(e)) => Poll::Ready(Err(Error::RecvError(e))),
-            Poll::Pending => {
-                if Instant::now().duration_since(self.started_at) > self.timeout {
-                    error!(tid = self.tid, "request timed out");
-                    Poll::Ready(Err(Error::Timeout(self.timeout)))
-                } else {
-                    // TODO basically a busy loop. Figure out how to wake at the right time when
-                    // timeout expiers, then remove this.
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
 
 impl RpcDhtRequestFuture {
-    pub fn new(inner: Arc<Mutex<RpcInner>>, tid: Tid, rx: Receiver<Arc<InResponse>>) -> Self {
-        Self {
-            inner,
-            tid,
-            rx,
-            started_at: Instant::now(),
-            timeout: DEFAULT_REQUEST_TIMEOUT,
-        }
+    pub fn new(
+        inner: Arc<Mutex<RpcInner>>,
+        tid: Tid,
+        rx: Receiver<Result<Arc<InResponse>>>,
+    ) -> Self {
+        Self { inner, tid, rx }
     }
     pub fn tid(&self) -> Tid {
         self.tid
@@ -907,7 +924,7 @@ impl DhtConfig {
 }
 
 impl RpcInner {
-    fn store_tid_sender(&mut self, tid: Tid, tx: Sender<Arc<InResponse>>) {
+    fn store_tid_sender(&mut self, tid: Tid, tx: Sender<Result<Arc<InResponse>>>) {
         self.pending_requests.insert(tid, tx);
     }
     fn store_qid_sender(&mut self, qid: QueryId, tx: Sender<Arc<QueryResult>>) {
@@ -924,33 +941,39 @@ impl RpcInner {
     /// query, request and bootstrap futures, which only need the state machine to move.
     /// Handing an event to one of the latter would drop it - and a dropped
     /// [`RpcEvent::CustomRequest`] is an incoming request that never gets answered.
-    fn poll_engine(self: Pin<&mut Self>, cx: &mut Context<'_>) {
+    fn poll_engine(self: Pin<&mut Self>, cx: &Context<'_>) {
         let pin = self.get_mut();
         let now = Instant::now();
         pin.wakers.register(cx.waker());
         let queued_before = pin.queued_events.len();
+        // Sockets and timers are polled for every poller at once. See `Wakers`.
+        let fan_out = pin
+            .fan_out
+            .get_or_insert_with(|| pin.wakers.fan_out())
+            .clone();
+        let fan_out_cx = &mut Context::from_waker(&fan_out);
 
-        if let Poll::Ready(()) = pin.bootstrap_job.poll(cx, now)
+        if let Poll::Ready(()) = pin.bootstrap_job.poll(fan_out_cx, now)
             && pin.kbuckets.iter().count() < 20
         {
             debug!("next bootstrap_job running");
             pin.bootstrap();
         }
 
-        if let Poll::Ready(()) = pin.ping_job.poll(cx, now) {
+        if let Poll::Ready(()) = pin.ping_job.poll(fan_out_cx, now) {
             pin.ping_some();
         }
 
         loop {
             // Look for a sent/received message
-            if let Poll::Ready(Some(event)) = Stream::poll_next(Pin::new(&mut pin.io), cx) {
+            if let Poll::Ready(Some(event)) = Stream::poll_next(Pin::new(&mut pin.io), fan_out_cx) {
                 if let Ok(Some(e)) = pin.inject_event(event) {
                     pin.queued_events.push_back(e);
                 }
                 continue;
             }
 
-            match pin.queries.poll(now, cx.waker().clone()) {
+            match pin.queries.poll(now, fan_out.clone()) {
                 QueryPoolEvent::Commit((query, cev)) => {
                     use commit::{Commit as C, CommitEvent as E, Progress as P};
                     // TODO add all commit handlers
@@ -1157,6 +1180,7 @@ impl RpcInner {
             down_hints_in_progress: Vec::new(),
             pending_requests: Default::default(),
             wakers: Default::default(),
+            fan_out: None,
             nat: NatSampler::default(),
             may_settle: !stays_ephemeral && !pinned_id,
             kbucket_pending_timeout: config.kbucket_pending_timeout,
@@ -1312,8 +1336,13 @@ impl RpcInner {
             IoHandlerEvent::InResponse(resp) => {
                 self.on_response(resp);
             }
-            IoHandlerEvent::RequestTimeout { message, query_id } => {
-                self.on_request_timeout(&message, query_id);
+            IoHandlerEvent::RequestTimeout {
+                message,
+                query_id,
+                socket,
+                waited,
+            } => {
+                self.on_request_timeout(&message, query_id, socket, waited);
             }
             IoHandlerEvent::ChanneledResponse(tid) => {
                 trace!(tid = tid, "Passed io response through channel")
@@ -1337,7 +1366,7 @@ impl RpcInner {
     fn on_response(&mut self, resp_data: Arc<InResponse>) {
         if let Some(tx) = self.pending_requests.remove(&resp_data.request.tid) {
             let _ = tx
-                .send(resp_data.clone())
+                .send(Ok(resp_data.clone()))
                 .inspect_err(|e| error!("Failed to send result to pending request: {e:?}"));
         }
         // An attached socket's traffic is external: its `to` is that socket's address, not
@@ -1400,11 +1429,29 @@ impl RpcInner {
 
     /// A request went unanswered. Like JS `_ontimeout`, the node it went to leaves the
     /// routing table: it is most likely gone, and we would otherwise keep handing it out.
-    fn on_request_timeout(&mut self, request: &RequestMsgData, query_id: Option<QueryId>) {
+    ///
+    /// Whoever is awaiting it hears [`Error::Timeout`] now, rather than waiting on a timer of
+    /// their own.
+    ///
+    /// A request from an attached socket leaves the routing table alone, like the rest of that
+    /// socket's traffic: it may have been sent only once, and a node that misses one datagram
+    /// is not therefore gone.
+    fn on_request_timeout(
+        &mut self,
+        request: &RequestMsgData,
+        query_id: Option<QueryId>,
+        socket: SocketId,
+        waited: Duration,
+    ) {
+        if let Some(tx) = self.pending_requests.remove(&request.tid) {
+            let _ = tx.send(Err(Error::Timeout(waited)));
+        }
         if let Some(query) = query_id.and_then(|id| self.queries.get(&id)) {
             query.write().unwrap().on_timeout(request);
         }
-        self.remove_peer(&IdBytes::from(cenc::calculate_peer_id(&request.to)));
+        if socket == SocketId::MAIN {
+            self.remove_peer(&IdBytes::from(cenc::calculate_peer_id(&request.to)));
+        }
     }
 
     /// Handle an incoming request.

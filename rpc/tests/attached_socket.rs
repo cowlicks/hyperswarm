@@ -218,6 +218,67 @@ async fn a_holepunch_on_the_main_socket_is_ignored() -> Result<()> {
     Ok(())
 }
 
+/// A node that misses one request from an attached socket keeps its place in the routing
+/// table. Such requests may be sent only once (NAT sampling does), and one lost datagram is
+/// no evidence a node has gone. The same timeout on the main socket does evict it: that is
+/// the control, and the rule since a node that stops answering is most likely gone.
+#[tokio::test]
+async fn a_timeout_on_an_attached_socket_leaves_the_routing_table_alone() -> Result<()> {
+    let bootstrap = bootstrapper().await?;
+    let bootstrap_addr = bootstrap.local_addr()?;
+
+    tokio::select! {
+        _ = drive(bootstrap.clone()) => unreachable!("a node's event loop never finishes"),
+        result = async {
+            let departing = joined_node(bootstrap_addr).await?;
+            let departing_addr = departing.local_addr()?;
+            let departing_id = departing.id();
+            // Keep the departing node answering until the node has met it directly: its reply
+            // carries its id, which is what puts it in the routing table.
+            let node = tokio::select! {
+                _ = drive(departing.clone()) => unreachable!("a node's event loop never finishes"),
+                node = async {
+                    let node = joined_node(bootstrap_addr).await?;
+                    node.ping(Peer::new(departing_addr)).await?;
+                    Ok::<_, Box<dyn std::error::Error>>(node)
+                } => node?,
+            };
+            let knows_departing =
+                || node.closer_nodes(departing_id).iter().any(|p| p.addr == departing_addr);
+            assert!(knows_departing(), "precondition: the node should know the departing one");
+            drop(departing);
+
+            let socket = node.attach_socket(UdxSocket::bind("127.0.0.1:0")?);
+            let once_from = |socket| {
+                let request = node.request_from_builder(
+                    OutRequestBuilder::new(Peer::new(departing_addr), commands::PING)
+                        .socket(socket)
+                        .send_once(),
+                );
+                async move {
+                    tokio::time::timeout(Duration::from_secs(3), request)
+                        .await
+                        .expect("a send-once request should time out after about 1 s")
+                }
+            };
+
+            assert!(matches!(once_from(socket).await, Err(Error::Timeout(_))));
+            assert!(
+                knows_departing(),
+                "one timeout on an attached socket evicted the node"
+            );
+
+            assert!(matches!(once_from(SocketId::MAIN).await, Err(Error::Timeout(_))));
+            assert!(
+                !knows_departing(),
+                "control: a timeout on the main socket should evict the node"
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        } => result?,
+    }
+    Ok(())
+}
+
 /// Any external command will do: the node has no handler, so it just surfaces as an event.
 const MARKER_COMMAND: Command = Command::External(ExternalCommand(7));
 

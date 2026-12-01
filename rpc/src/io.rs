@@ -160,6 +160,7 @@ pub struct OutRequestBuilder {
     target: Option<IdBytes>,
     value: Option<Vec<u8>>,
     socket: SocketId,
+    max_sends: u32,
 }
 
 macro_rules! setter {
@@ -182,7 +183,15 @@ impl OutRequestBuilder {
             value: None,
             id: None,
             socket: SocketId::MAIN,
+            max_sends: MAX_REQUEST_SENDS,
         }
+    }
+    /// Give up after the first send instead of resending an unanswered request, so it times
+    /// out after one resend interval (1 s) rather than three. JS's `retry: false`, which NAT
+    /// sampling uses: a node that does not answer at once is not worth waiting on.
+    pub fn send_once(mut self) -> Self {
+        self.max_sends = 1;
+        self
     }
     pub fn peer(mut self, peer: Peer) -> Self {
         self.peer = peer;
@@ -203,7 +212,8 @@ impl OutRequestBuilder {
 /// OutMessage contains outgoing messages data, including local metadata for managing messages
 #[derive(Debug)]
 pub enum OutMessage {
-    Request((Option<QueryId>, RequestMsgData, Option<Sender<()>>)),
+    /// A request, and how many times to send it before giving up.
+    Request((Option<QueryId>, RequestMsgData, Option<Sender<()>>, u32)),
     Reply((Option<Sender<()>>, ReplyMsgData)),
     /// A request forwarded on someone else's behalf. Sent once and never tracked, because its
     /// reply goes to whoever sent the original. See [`IoHandler::relay`].
@@ -215,7 +225,7 @@ pub enum OutMessage {
 impl OutMessage {
     fn into_sendable(self) -> (MsgData, SocketAddr, Option<Sender<()>>) {
         match self {
-            OutMessage::Request((_query_id, msg, tx)) => {
+            OutMessage::Request((_query_id, msg, tx, _max_sends)) => {
                 let dest = SocketAddr::from(&msg.to);
                 (MsgData::Request(msg), dest, tx)
             }
@@ -232,6 +242,18 @@ impl OutMessage {
     }
 }
 
+/// A request to queue for sending. See [`IoHandler::enqueue_request`].
+#[derive(Debug)]
+pub struct QueuedRequest {
+    pub query_id: Option<QueryId>,
+    pub message: RequestMsgData,
+    /// Fires once the request has gone out.
+    pub sent_tx: Option<Sender<()>>,
+    pub socket: SocketId,
+    /// Give up once it has been sent this many times.
+    pub max_sends: u32,
+}
+
 #[derive(Debug)]
 struct InflightRequest {
     /// The message send
@@ -239,6 +261,8 @@ struct InflightRequest {
     /// When the request was last sent, or queued to be resent
     last_sent: Instant,
     times_sent: u32,
+    /// Give up once it has been sent this many times.
+    max_sends: u32,
     // Identifier for the query this request is used with
     query_id: Option<QueryId>,
     /// Where it was sent from, so a resend leaves from the same place.
@@ -398,13 +422,14 @@ impl IoHandler {
             value,
             id,
             socket,
+            max_sends,
         }: OutRequestBuilder,
     ) -> QueryAndTid {
         let id = id.or_else(|| (!self.ephemeral).then(|| self.id().0));
         let tid = tid.unwrap_or_else(|| self.new_tid());
-        self.enqueue_request((
+        self.enqueue_request(QueuedRequest {
             query_id,
-            RequestMsgData {
+            message: RequestMsgData {
                 tid,
                 to: peer,
                 id,
@@ -413,9 +438,10 @@ impl IoHandler {
                 target: target.map(|x| x.into()),
                 value,
             },
-            None,
+            sent_tx: None,
             socket,
-        ));
+            max_sends,
+        });
         (query_id, tid)
     }
 
@@ -430,9 +456,9 @@ impl IoHandler {
     ) -> QueryAndTid {
         let id = (!self.ephemeral).then(|| self.id().0);
         let tid = self.new_tid();
-        self.enqueue_request((
+        self.enqueue_request(QueuedRequest {
             query_id,
-            RequestMsgData {
+            message: RequestMsgData {
                 tid,
                 to: peer,
                 id,
@@ -441,23 +467,27 @@ impl IoHandler {
                 target: target.map(|x| x.0),
                 value,
             },
-            None,
-            SocketId::MAIN,
-        ));
+            sent_tx: None,
+            socket: SocketId::MAIN,
+            max_sends: MAX_REQUEST_SENDS,
+        });
         (query_id, tid)
     }
 
     pub fn enqueue_request(
         &mut self,
-        (query_id, message, sent_tx, socket): (
-            Option<QueryId>,
-            RequestMsgData,
-            Option<Sender<()>>,
-            SocketId,
-        ),
+        QueuedRequest {
+            query_id,
+            message,
+            sent_tx,
+            socket,
+            max_sends,
+        }: QueuedRequest,
     ) {
-        self.pending_send
-            .push_back((socket, OutMessage::Request((query_id, message, sent_tx))));
+        self.pending_send.push_back((
+            socket,
+            OutMessage::Request((query_id, message, sent_tx, max_sends)),
+        ));
         self.maybe_wake();
     }
     pub fn error(
@@ -610,7 +640,7 @@ impl IoHandler {
             OutMessage::Resend(tid) => match self.pending_recv.get(&tid) {
                 Some(req) => (
                     req.socket,
-                    OutMessage::Request((req.query_id, req.message.clone(), None)),
+                    OutMessage::Request((req.query_id, req.message.clone(), None, req.max_sends)),
                     true,
                 ),
                 // Answered while the resend was queued.
@@ -629,7 +659,7 @@ impl IoHandler {
             return None;
         }
         let out = match &msg {
-            OutMessage::Request((query_id, message, _tx)) => {
+            OutMessage::Request((query_id, message, _tx, max_sends)) => {
                 let tid = message.tid;
                 if !is_resend {
                     self.pending_recv.insert(
@@ -638,6 +668,7 @@ impl IoHandler {
                             message: message.clone(),
                             last_sent: Instant::now(),
                             times_sent: 1,
+                            max_sends: *max_sends,
                             query_id: *query_id,
                             socket: send_from,
                         },
@@ -687,7 +718,7 @@ impl IoHandler {
     }
 
     /// Resend requests whose reply is overdue, and time out the first one that has been
-    /// sent [`MAX_REQUEST_SENDS`] times. Arms `request_timer` for the next deadline.
+    /// sent as many times as it may be ([`MAX_REQUEST_SENDS`] unless it asked for fewer). Arms `request_timer` for the next deadline.
     fn poll_request_timeouts(&mut self, cx: &mut Context<'_>) -> Option<IoHandlerEvent> {
         let now = Instant::now();
         let mut next_deadline: Option<Instant> = None;
@@ -698,7 +729,7 @@ impl IoHandler {
                 next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
                 continue;
             }
-            if req.times_sent >= MAX_REQUEST_SENDS {
+            if req.times_sent >= req.max_sends {
                 timed_out = Some(*tid);
                 break;
             }
@@ -717,6 +748,8 @@ impl IoHandler {
             return Some(IoHandlerEvent::RequestTimeout {
                 message: req.message,
                 query_id: req.query_id,
+                socket: req.socket,
+                waited: REQUEST_RESEND_INTERVAL * req.times_sent,
             });
         }
 
@@ -829,6 +862,10 @@ pub enum IoHandlerEvent {
     RequestTimeout {
         message: RequestMsgData,
         query_id: Option<QueryId>,
+        /// The socket it was sent from.
+        socket: SocketId,
+        /// How long it went unanswered before we gave up.
+        waited: Duration,
     },
     /// Error while decoding a message from socket
     /// TODO unused
@@ -920,7 +957,13 @@ mod test {
             value: None,
         };
         let query_id = Some(QueryId(42));
-        a.enqueue_request((query_id, msg.clone(), None, SocketId::MAIN));
+        a.enqueue_request(QueuedRequest {
+            query_id,
+            message: msg.clone(),
+            sent_tx: None,
+            socket: SocketId::MAIN,
+            max_sends: MAX_REQUEST_SENDS,
+        });
         a.next().await;
         let IoHandlerEvent::InRequest { message: res, .. } = b.next().await.unwrap() else {
             panic!()

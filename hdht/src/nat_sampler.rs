@@ -83,8 +83,11 @@ impl NatSampler {
             }
             self.pings.push(
                 self.rpc.request_from_builder(
+                    // Sent once, as JS does (`retry: false`): a node that does not answer
+                    // straight away costs one resend interval, not three.
                     OutRequestBuilder::new(Peer::new(node.addr), commands::PING)
-                        .socket(self.socket.id()),
+                        .socket(self.socket.id())
+                        .send_once(),
                 ),
             );
         }
