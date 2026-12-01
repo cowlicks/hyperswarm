@@ -694,8 +694,11 @@ impl Future for RpcDhtRequestFuture {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         {
+            // Drive the node so our reply can arrive, leaving any events it turns up queued
+            // for the `Stream` consumer, as `future_poller!` does. Popping one here would drop
+            // it: an incoming request never answered, a holepunch never seen.
             let mut inner = self.inner.lock().unwrap();
-            let _ = Stream::poll_next(Pin::new(&mut *inner), cx);
+            Pin::new(&mut *inner).poll_engine(cx);
         }
 
         match Pin::new(&mut self.rx).poll(cx) {

@@ -24,6 +24,25 @@ const HAMMER_TIME: Duration = Duration::from_millis(400);
 
 #[tokio::test]
 async fn incoming_requests_survive_a_concurrent_query() -> Result<()> {
+    assert_none_dropped_while(Busy::Querying).await
+}
+
+/// The same with a lone request in flight. A request future used to pop the node's next
+/// event off the queue and throw it away, rather than just driving the node the way the
+/// query and bootstrap futures do.
+#[tokio::test]
+async fn incoming_requests_survive_a_concurrent_request() -> Result<()> {
+    assert_none_dropped_while(Busy::Requesting).await
+}
+
+/// What keeps the server's state machine polled, in place of its own event loop.
+#[derive(Clone, Copy)]
+enum Busy {
+    Querying,
+    Requesting,
+}
+
+async fn assert_none_dropped_while(busy: Busy) -> Result<()> {
     let bootstrap = Rpc::with_config(
         DhtConfig::default()
             .empty_bootstrap_nodes()
@@ -34,18 +53,18 @@ async fn incoming_requests_survive_a_concurrent_query() -> Result<()> {
 
     let received = tokio::select! {
         _ = drive(bootstrap.clone()) => unreachable!("a node's event loop never finishes"),
-        result = scenario(bootstrap_addr) => result?,
+        result = scenario(bootstrap_addr, busy) => result?,
     };
 
     assert_eq!(
         received, REQUESTS,
-        "a request that arrived while the node was querying was dropped instead of being \
-         surfaced as an RpcEvent"
+        "a request that arrived while the node was busy with its own was dropped instead of \
+         being surfaced as an RpcEvent"
     );
     Ok(())
 }
 
-async fn scenario(bootstrap_addr: SocketAddr) -> Result<usize> {
+async fn scenario(bootstrap_addr: SocketAddr, busy: Busy) -> Result<usize> {
     let server = node(bootstrap_addr).await?;
     let client = node(bootstrap_addr).await?;
     let server_addr = server.local_addr()?;
@@ -62,12 +81,18 @@ async fn scenario(bootstrap_addr: SocketAddr) -> Result<usize> {
         }
     }
 
-    // The server's state machine is polled *only* by its own queries for the whole window
-    // the client is sending in. Nothing here polls the server as a `Stream` yet, so every
-    // arriving datagram is read by a query poll - which is exactly the case that used to
+    // The server's state machine is polled *only* by its own query or request for the whole
+    // window the client is sending in. Nothing here polls the server as a `Stream` yet, so
+    // every arriving datagram is read by that poll - which is exactly the case that used to
     // lose events.
+    let keep_busy = async {
+        match busy {
+            Busy::Querying => query_continuously(&server).await,
+            Busy::Requesting => request_continuously(&server).await,
+        }
+    };
     tokio::select! {
-        _ = query_continuously(&server) => unreachable!("the query loop runs until cancelled"),
+        _ = keep_busy => unreachable!("the busy loop runs until cancelled"),
         _ = tokio::time::timeout(HAMMER_TIME, hammer(&client, server_addr)) => {}
     }
 
@@ -90,6 +115,18 @@ async fn query_continuously(rpc: &Rpc) {
         let mut query = rpc.query(QueryArgs::new(commands::FIND_NODE, IdBytes::random()));
         while query.next().await.is_some() {}
         let _ = query.await;
+    }
+}
+
+/// Keep a request in flight to a peer that never answers, so it stays pending throughout.
+async fn request_continuously(rpc: &Rpc) {
+    // Bound, so the requests go nowhere rather than bouncing off a closed port.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a silent socket");
+    let silent_addr = silent.local_addr().expect("silent socket address");
+    loop {
+        let _ = rpc
+            .request(commands::PING, None, None, Peer::new(silent_addr), None)
+            .await;
     }
 }
 
