@@ -1098,6 +1098,9 @@ impl Stream for DhtInner {
             };
             match event {
                 dht_rpc::RpcEvent::CustomRequest(request) => self.on_request(request)?,
+                // Nothing holds an attached socket yet. The socket pool will hand these to
+                // whoever does.
+                dht_rpc::RpcEvent::HolepunchDatagram { .. } => {}
                 dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
                 dht_rpc::RpcEvent::ResponseResult(_)
                 | dht_rpc::RpcEvent::RoutingUpdated { .. }

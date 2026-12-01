@@ -24,7 +24,7 @@ use super::{
     message::{MsgData, ReplyMsgData, RequestMsgData},
     query::QueryId,
     stateobserver::Observer,
-    stream::MessageDataStream,
+    stream::{Incoming, MessageDataStream},
     thirty_two_random_bytes,
 };
 
@@ -781,10 +781,15 @@ impl Stream for IoHandler {
             }
         }
         match received {
-            Some((socket, Ok((msg, rinfo)))) => {
+            Some((socket, Ok((Incoming::Message(msg), rinfo)))) => {
                 let out = pin.on_message(msg, rinfo, socket);
                 cx.waker().wake_by_ref();
                 return Poll::Ready(Some(out));
+            }
+            Some((socket, Ok((Incoming::Holepunch, from)))) => {
+                trace!(name = pin.name(), socket =? socket, from =? from, "RX:Holepunch");
+                cx.waker().wake_by_ref();
+                return Poll::Ready(Some(IoHandlerEvent::InHolepunch { socket, from }));
             }
             Some((socket, Err(err))) => {
                 let out = IoHandlerEvent::InSocketErr { err };
@@ -835,6 +840,8 @@ pub enum IoHandlerEvent {
     InResponseBadRequestId { message: ReplyMsgData, peer: Peer },
     /// A Response to message handled by a request future
     ChanneledResponse(Tid),
+    /// A holepunch datagram arrived. See [`Incoming::Holepunch`].
+    InHolepunch { socket: SocketId, from: SocketAddr },
 }
 
 impl IoHandlerEvent {
@@ -851,6 +858,7 @@ impl IoHandlerEvent {
             Ihe::InSocketErr { .. } => "InSocketErr",
             Ihe::InResponseBadRequestId { .. } => "InResponseBadRequestId",
             Ihe::ChanneledResponse(_) => "ChanneledResponse",
+            Ihe::InHolepunch { .. } => "InHolepunch",
         }
         .to_string()
     }

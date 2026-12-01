@@ -34,7 +34,7 @@ pub use crate::{
     // `DhtConfig::socket` is public, so the type it holds has to be nameable from outside:
     // it is how a caller runs a node on a socket it built itself, such as one on a
     // simulated network, rather than one bound by `DhtConfig::bind`.
-    stream::MessageDataStream,
+    stream::{Incoming, MessageDataStream},
 };
 
 #[cfg(test)]
@@ -1246,6 +1246,16 @@ impl RpcInner {
             IoHandlerEvent::ChanneledResponse(tid) => {
                 trace!(tid = tid, "Passed io response through channel")
             }
+            IoHandlerEvent::InHolepunch { socket, from } => {
+                // The main socket is the node, and nothing punches through to a node: it is
+                // either reachable or it takes part in punching from a socket of its own.
+                // JS dht-rpc ignores these too (`rpc/index.js:118`).
+                if socket == SocketId::MAIN {
+                    trace!(from =? from, "ignoring a holepunch datagram on the main socket");
+                    return Ok(None);
+                }
+                return Ok(Some(RpcEvent::HolepunchDatagram { socket, from }));
+            }
         }
         Ok(None)
     }
@@ -1804,6 +1814,9 @@ impl RpcInner {
 
 #[derive(Debug)]
 pub enum RpcEvent {
+    /// A holepunch datagram arrived on an attached socket: a packet from `from` got through
+    /// to `socket`. See [`Incoming::Holepunch`]. Never raised for the main socket.
+    HolepunchDatagram { socket: SocketId, from: SocketAddr },
     /// Result wrapping an incomming Request
     /// Only emits Ok on custom/external commands. Errs on any request error (custom or non-custom)
     CustomRequest(CustomCommandRequest),

@@ -41,8 +41,27 @@ impl MessageDataStream {
     }
 }
 
+/// What arrived on a socket.
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every datagram is a `Message`, so boxing it would add an allocation per \
+              message to save space only on the rare holepunch"
+)]
+pub enum Incoming {
+    /// An rpc message.
+    Message(MsgData),
+    /// A datagram of one byte or less. A holepuncher sends these to open a NAT mapping, and
+    /// the only thing they say is that a packet from the sender's address got through. JS
+    /// draws the line the same way: anything longer goes to dht-rpc (`buf.byteLength > 1`).
+    Holepunch,
+}
+
+/// The longest datagram that is a holepunch rather than an rpc message.
+const MAX_HOLEPUNCH_LEN: usize = 1;
+
 impl Stream for MessageDataStream {
-    type Item = Result<(MsgData, SocketAddr)>;
+    type Item = Result<(Incoming, SocketAddr)>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         // Keep the receive future between polls: it holds our place in the socket's queue, and
@@ -52,10 +71,13 @@ impl Stream for MessageDataStream {
             .take()
             .unwrap_or_else(|| self.socket.recv());
         match Pin::new(&mut next_message).poll(cx) {
+            Poll::Ready(Ok((addr, buff))) if buff.len() <= MAX_HOLEPUNCH_LEN => {
+                Poll::Ready(Some(Ok((Incoming::Holepunch, addr))))
+            }
             Poll::Ready(Ok((addr, buff))) => match MsgData::decode(&buff) {
                 Ok((msg, _rest)) => {
                     debug_assert!(_rest.is_empty());
-                    Poll::Ready(Some(Ok((msg, addr))))
+                    Poll::Ready(Some(Ok((Incoming::Message(msg), addr))))
                 }
                 // TODO we should pass through the address that we got this error from
                 // but to do that we need to add a new: enum MsgDataStreamError and use it here
@@ -128,7 +150,7 @@ mod test {
         });
         one.send((expected.clone(), two.local_addr()?)).await?;
         let (result, _sender) = two.next().await.unwrap()?;
-        assert_eq!(result, expected);
+        assert_eq!(result, Incoming::Message(expected));
 
         Ok(())
     }

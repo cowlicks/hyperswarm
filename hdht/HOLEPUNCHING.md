@@ -111,7 +111,11 @@ every Rust payload sends as `false`, and JS's own `acquire` never reuses a socke
 | P4 | `SocketPool`, `SocketRef`, the factory, connections taking a `SocketRef` | A socket stays open while any clone lives and closes after the last |
 | P5 | Sample a pooled socket's NAT: the `autoSample` half of `nat.js` slice A left out | On `tapnat`: `Consistent` behind a port-restricted cone, `Random` behind a symmetric NAT, main socket's id unchanged in both |
 
-Progress: P1 done (`c962fb4`). P2 done: `Rpc::attach_socket` / `detach_socket`, tested in
+Progress: P1 done (`c962fb4`). P3 done: `MessageDataStream` yields `Incoming::Holepunch` for
+datagrams of a byte or less, raised as `RpcEvent::HolepunchDatagram` on attached sockets and
+dropped on the main one. Along the way, `c01e43f` fixed `RpcDhtRequestFuture` popping and
+discarding the node's queued events, which also affects `master`.
+P2 done (`2fe5134`): `Rpc::attach_socket` / `detach_socket`, tested in
 `../rpc/tests/attached_socket.rs`, each test checked to fail with its fix removed. Untested:
 that a request *arriving* on an attached socket stays out of the routing table, which needs a
 peer the node can have met no other way.

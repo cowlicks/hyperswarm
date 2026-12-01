@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use common::{Result, bootstrapper, drive, joined_node, v4};
 use dht_rpc::{
-    Error, MessageDataStream, MsgData, OutRequestBuilder, Peer, Rpc, SocketId, commands,
-    id_from_address,
+    Command, Error, ExternalCommand, Incoming, MessageDataStream, MsgData, OutRequestBuilder, Peer,
+    RequestMsgData, Rpc, RpcEvent, SocketId, commands, id_from_address,
 };
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use udx::UdxSocket;
 
 /// The request leaves from the attached socket, and its reply comes back to it.
@@ -159,6 +159,81 @@ async fn detaching_fails_requests_still_in_flight() -> Result<()> {
     Ok(())
 }
 
+/// A holepunch is a datagram of one byte, and all it says is that a packet from its sender
+/// got through to this socket. The node reports which socket and which sender, so whoever
+/// owns the socket can tell its punch has landed.
+#[tokio::test]
+async fn a_holepunch_on_an_attached_socket_is_reported() -> Result<()> {
+    let mut node = bootstrapper().await?;
+    let attached = UdxSocket::bind("127.0.0.1:0")?;
+    let attached_addr = attached.local_addr()?;
+    let socket = node.attach_socket(attached);
+
+    let puncher = UdxSocket::bind("127.0.0.1:0")?;
+    puncher.send(attached_addr, &[0]);
+
+    let event = tokio::time::timeout(Duration::from_secs(1), next_notable_event(&mut node))
+        .await
+        .expect("the holepunch was never reported");
+    let RpcEvent::HolepunchDatagram { socket: on, from } = event else {
+        panic!("expected a holepunch, got {event:?}");
+    };
+    assert_eq!(on, socket, "reported against the wrong socket");
+    assert_eq!(from, puncher.local_addr()?, "reported the wrong sender");
+    Ok(())
+}
+
+/// The main socket is the node itself, and nothing punches through to it, so a holepunch
+/// there is dropped, as JS dht-rpc drops it. Before this it failed to decode and was logged
+/// as a socket error.
+///
+/// A request sent right after it is the marker. Both leave from one socket, whose send queue
+/// keeps them in order, and arrive on one socket, so the marker cannot be reported before the
+/// holepunch would have been. (Two sending sockets would race: each has a driver of its own.)
+#[tokio::test]
+async fn a_holepunch_on_the_main_socket_is_ignored() -> Result<()> {
+    let mut node = bootstrapper().await?;
+    let node_addr = node.local_addr()?;
+
+    let mut sender = MessageDataStream::defualt_bind()?;
+    sender.socket().send(node_addr, &[0]);
+    let marker = RequestMsgData {
+        tid: 1,
+        to: Peer::new(node_addr),
+        command: MARKER_COMMAND,
+        id: None,
+        token: None,
+        target: None,
+        value: None,
+    };
+    sender.send((MsgData::Request(marker), node_addr)).await?;
+
+    let event = tokio::time::timeout(Duration::from_secs(1), next_notable_event(&mut node))
+        .await
+        .expect("the marker request was never reported");
+    assert!(
+        matches!(event, RpcEvent::CustomRequest(_)),
+        "a holepunch on the main socket was reported: {event:?}"
+    );
+    Ok(())
+}
+
+/// Any external command will do: the node has no handler, so it just surfaces as an event.
+const MARKER_COMMAND: Command = Command::External(ExternalCommand(7));
+
+/// The next holepunch or incoming request, skipping the node's routine events.
+async fn next_notable_event(node: &mut Rpc) -> RpcEvent {
+    loop {
+        match node.next().await {
+            Some(event @ (RpcEvent::HolepunchDatagram { .. } | RpcEvent::CustomRequest(_))) => {
+                return event;
+            }
+            Some(_) => continue,
+            None => panic!("a node's event stream never ends"),
+        }
+    }
+}
+
 async fn ping(
     node: &Rpc,
     to: std::net::SocketAddr,
@@ -178,7 +253,7 @@ async fn id_sent_from(node: &Rpc, socket: SocketId) -> Result<Option<[u8; 32]>> 
         _ = request => panic!("the listener never answers, so the request cannot finish"),
         received = listener.next() => {
             let (message, _from) = received.expect("socket closed")?;
-            let MsgData::Request(request) = message else {
+            let Incoming::Message(MsgData::Request(request)) = message else {
                 panic!("expected a request, got {message:?}");
             };
             Ok(request.id)
