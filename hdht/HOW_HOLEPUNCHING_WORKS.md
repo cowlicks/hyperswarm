@@ -265,19 +265,23 @@ As of 2026-12-01 (see [`HOLEPUNCHING.md`](HOLEPUNCHING.md) for the plan):
 
 **Done.** The socket analysis (`src/nat.rs`) and its sampler (`src/nat_sampler.rs`), the socket
 pool (`src/socket_pool.rs`), sending and receiving rpc traffic on pooled sockets, routing
-holepunch datagrams to their socket, and the `HolepunchPayload` wire format.
+holepunch datagrams to their socket, the `HolepunchPayload` wire format, relaying holepunch
+rounds, and the firewall check (`src/firewall_check.rs`), whose verdict a server's handshake
+now reports as `OPEN` or `UNKNOWN`.
 
 **Different from JS, and why it matters:**
 
-- Every Rust node says `OPEN` in its handshake and advertises the address it bound, not its
-  public one. Nothing measures whether it is firewalled: Rust answers `PING_NAT` but never
-  sends one. A Rust node behind a NAT therefore tells peers to connect straight to an address
-  they cannot reach.
+- A Rust *client* still says `OPEN` in its handshake, whatever the check found: told
+  `UNKNOWN`, a JS server waits for a punch, and a Rust client cannot punch yet.
+- The firewall check asks for its replies on a fresh pooled socket rather than on the main
+  socket, which has mappings everywhere. See the next point. It runs once, after
+  bootstrapping, where JS checks again from time to time.
 - A Rust server never sends `holepunch` info, so a JS client never tries to punch to it. A
   Rust node relays holepunch rounds between other peers, but as the server it drops them,
   since it has no puncher yet.
 - A Rust node behind a NAT takes up a node id as soon as other nodes agree on where they see
   it, so it enters routing tables. A JS node stays ephemeral until it passes the firewall
   test.
-- Rust has one main socket where JS has a server socket and a client socket. Pooled sockets
-  can stand in for the client socket when the firewall test is ported.
+- Rust has one main socket where JS has a server socket and a client socket. For the
+  firewall test, a pooled socket that has never sent anything stands in for JS's silent
+  server socket.

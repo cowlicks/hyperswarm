@@ -34,7 +34,9 @@ use crate::{
     },
     commands,
     crypto::PublicKey,
-    decode_peer_handshake_response, namespace,
+    decode_peer_handshake_response,
+    firewall_check::{FirewallCheck, reachable_address},
+    namespace,
     next_router::{StreamIdMaker, connection::Connection},
     persistent::{MAX_RECORDS_PER_TOPIC, PeerRecordCache, PeerRouter, RouterEntry},
     request_announce_or_unannounce_value,
@@ -144,6 +146,12 @@ impl Dht {
     }
     pub fn bootstrap(&self) -> BootstrapFuture {
         self.inner.read().unwrap().bootstrap()
+    }
+    /// Whether strangers may be unable to reach this node unsolicited. `true` until a check
+    /// run after bootstrapping finds otherwise, and handshakes say `Open` only once it is
+    /// `false`. JS's `dht.firewalled`.
+    pub fn firewalled(&self) -> bool {
+        self.inner.read().unwrap().firewalled
     }
     /// Connect to a peer by their public key.
     ///
@@ -357,6 +365,11 @@ pub struct DhtInner {
     answered_handshakes: HashMap<Vec<u8>, AnsweredHandshake>,
     /// Sockets for connections to talk from. Every connection rides the main socket for now.
     socket_pool: SocketPool,
+    /// Whether strangers may be unable to reach us unsolicited. Assumed until a
+    /// [`FirewallCheck`] says otherwise, as JS assumes.
+    firewalled: bool,
+    /// Started once the node has bootstrapped and has nodes to ask.
+    firewall_check: Option<FirewallCheck>,
 }
 
 impl DhtInner {
@@ -381,7 +394,41 @@ impl DhtInner {
             peer_records: PeerRecordCache::new(),
             peer_router: PeerRouter::new(),
             answered_handshakes: Default::default(),
+            firewalled: true,
+            firewall_check: None,
         })
+    }
+
+    /// What a handshake says about reaching us: `Open` and the address strangers can reach us
+    /// at, or `Unknown`, which in a handshake means firewalled. The bound address goes along
+    /// too unless it is a wildcard, for a peer on the same LAN. JS's choice of `firewall` and
+    /// `addresses4` in `server.js` and `connect.js`, which only ever say those two values.
+    fn handshake_firewall_and_addresses(&self) -> Result<(Firewall, Vec<SocketAddrV4>)> {
+        let SocketAddr::V4(bound) = self.rpc.local_addr()? else {
+            return Err(Error::Ipv6NotSupported);
+        };
+        let reachable = reachable_address(&self.rpc, self.firewalled);
+        let mut addresses: Vec<SocketAddrV4> = reachable.into_iter().collect();
+        if !bound.ip().is_unspecified() && reachable != Some(bound) {
+            addresses.push(bound);
+        }
+        let firewall = if reachable.is_some() {
+            Firewall::Open
+        } else {
+            Firewall::Unknown
+        };
+        Ok((firewall, addresses))
+    }
+
+    /// Drive the firewall check, if one is running, and take its verdict when it lands.
+    fn poll_firewall_check(&mut self, cx: &mut Context<'_>) {
+        let Some(check) = self.firewall_check.as_mut() else {
+            return;
+        };
+        if let Poll::Ready(firewalled) = Pin::new(check).poll(cx) {
+            self.firewalled = firewalled;
+            self.firewall_check = None;
+        }
     }
     /// Get underlying [`Rpc`]
     pub(crate) fn get_rpc(&self) -> Rpc {
@@ -873,12 +920,10 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         let udx_local_id = self.id_maker.new_id();
 
         // Build our NoisePayload with our UDX info for the response
-        let SocketAddr::V4(local_addr) = self.rpc.local_addr()? else {
-            return Err(Error::Ipv6NotSupported);
-        };
+        let (firewall, addresses) = self.handshake_firewall_and_addresses()?;
         let server_np = NoisePayloadBuilder::default()
-            .firewall(Firewall::Open)
-            .addresses4(Some(vec![local_addr]))
+            .firewall(firewall)
+            .addresses4(Some(addresses))
             .udx(Some(
                 UdxInfoBuilder::default()
                     .reusable_socket(false)
@@ -1122,8 +1167,13 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             local_keypair,
         }: PeerHandshakeArgs,
     ) -> Result<PeerHandshake> {
-        let SocketAddr::V4(addr) = self.rpc.local_addr()? else {
-            todo!()
+        // Always `Open` from a client, unlike a server's honest answer: told `Unknown`, a JS
+        // server waits for the client to punch or reach it first instead of connecting, and a
+        // Rust client has no puncher yet (slice E), so the connection never forms. Seen in
+        // `js_discovers_rust_peers`. JS's server ignores a client's `addresses4` when told
+        // `Open` and dials the address the relay saw, so the bound address is enough.
+        let SocketAddr::V4(bound) = self.rpc.local_addr()? else {
+            return Err(Error::Ipv6NotSupported);
         };
 
         let relay_address = relay_address
@@ -1150,7 +1200,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         let udx_local_id = self.id_maker.new_id();
         let np = NoisePayloadBuilder::default()
             .firewall(Firewall::Open)
-            .addresses4(Some(vec![addr]))
+            .addresses4(Some(vec![bound]))
             .udx(Some(
                 UdxInfoBuilder::default()
                     .reusable_socket(false)
@@ -1224,7 +1274,10 @@ impl Stream for DhtInner {
             let event = match Stream::poll_next(Pin::new(&mut self.rpc), cx) {
                 Poll::Ready(Some(event)) => event,
                 Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    self.poll_firewall_check(cx);
+                    return Poll::Pending;
+                }
             };
             match event {
                 dht_rpc::RpcEvent::CustomRequest(request) => self.on_request(request)?,
@@ -1232,9 +1285,15 @@ impl Stream for DhtInner {
                 // whoever does.
                 dht_rpc::RpcEvent::HolepunchDatagram { .. } => {}
                 dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
+                // JS checks as part of bootstrapping, once it has nodes to ask.
+                dht_rpc::RpcEvent::Bootstrapped(_) => {
+                    if self.firewall_check.is_none() {
+                        self.firewall_check =
+                            Some(FirewallCheck::new(&self.rpc, &self.socket_pool));
+                    }
+                }
                 dht_rpc::RpcEvent::ResponseResult(_)
                 | dht_rpc::RpcEvent::RoutingUpdated { .. }
-                | dht_rpc::RpcEvent::Bootstrapped(_)
                 | dht_rpc::RpcEvent::QueryResult(_)
                 | dht_rpc::RpcEvent::QueryResponse(_) => {}
             }
@@ -1914,6 +1973,59 @@ mod test {
         ));
         assert!(server.pending_connections.is_empty());
         assert!(server.answered_handshakes.is_empty());
+        Ok(())
+    }
+
+    /// A node on loopback that nobody has told its address yet.
+    async fn lone_node() -> Result<(DhtInner, SocketAddrV4)> {
+        let node = DhtInner::with_config(
+            DhtConfig::default()
+                .empty_bootstrap_nodes()
+                .bind("127.0.0.1:0")?,
+        )
+        .await?;
+        let SocketAddr::V4(bound) = node.local_addr()? else {
+            panic!("bound a v4 address")
+        };
+        Ok((node, bound))
+    }
+
+    #[tokio::test]
+    async fn a_firewalled_node_says_unknown_and_gives_its_bound_address() -> Result<()> {
+        let (node, bound) = lone_node().await?;
+        node.rpc.set_address(bound);
+        assert!(node.firewalled, "assumed until checked");
+        assert_eq!(
+            node.handshake_firewall_and_addresses()?,
+            (Firewall::Unknown, vec![bound])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_that_passed_the_check_says_open_with_its_address() -> Result<()> {
+        let (mut node, bound) = lone_node().await?;
+        node.rpc.set_address(bound);
+        node.firewalled = false;
+        assert_eq!(
+            node.handshake_firewall_and_addresses()?,
+            (Firewall::Open, vec![bound]),
+            "the reachable address, given once"
+        );
+        Ok(())
+    }
+
+    /// JS's `remoteAddress()` is null when the external port differs from the bound one.
+    #[tokio::test]
+    async fn a_remapped_port_is_not_open_even_when_unfirewalled() -> Result<()> {
+        let (mut node, bound) = lone_node().await?;
+        node.rpc
+            .set_address(SocketAddrV4::new(*bound.ip(), bound.port().wrapping_add(1)));
+        node.firewalled = false;
+        assert_eq!(
+            node.handshake_firewall_and_addresses()?,
+            (Firewall::Unknown, vec![bound])
+        );
         Ok(())
     }
 

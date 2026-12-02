@@ -30,6 +30,7 @@ use crate::cenc::HandshakeSteps;
 
 mod cenc;
 mod crypto;
+mod firewall_check;
 mod nat;
 mod nat_sampler;
 mod next_router;

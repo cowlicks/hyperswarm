@@ -486,6 +486,15 @@ impl Rpc {
         self.inner.lock().unwrap().closer_nodes(key, K_VALUE.into())
     }
 
+    /// Where other nodes see the main socket, once enough of their replies agree on it. JS's
+    /// `dht.host` and `dht.port`.
+    ///
+    /// This is where replies reach us, not proof that anyone can reach us unsolicited: a NAT
+    /// lets replies back through the mapping our request opened.
+    pub fn own_address(&self) -> Option<SocketAddrV4> {
+        self.inner.lock().unwrap().nat.addr()
+    }
+
     /// Tell the node the address other nodes reach it on, settling its id immediately.
     ///
     /// Same purpose as [`DhtConfig::set_address`], for when the address isn't known until
@@ -1415,6 +1424,10 @@ impl RpcInner {
                 Command::Internal(InternalCommand::Ping) => {
                     self.on_pong(&resp_data.response, resp_data.peer.clone());
                 }
+                // Whoever asked has it already, through `pending_requests` above. It is meant
+                // to arrive on another socket, so one here came back through a mapping, which
+                // is the firewall check's business, not the node's.
+                Command::Internal(InternalCommand::PingNat) => {}
                 Command::External(_) => {
                     self.enque_stream_event(RpcEvent::ResponseResult(Ok(ResponseOk::Response(
                         resp_data,

@@ -94,6 +94,23 @@ async fn rs_swarm_announce_lookup() -> Result<()> {
     Ok(())
 }
 
+/// A node that strangers can reach finds that out after bootstrapping, so its handshakes say
+/// `Open`. Every node here is on loopback, with nothing in the way.
+#[tokio::test]
+async fn rs_swarm_a_reachable_node_stops_being_firewalled() -> Result<()> {
+    let tn = RustTestnet::new(2).await?;
+    let node = &tn.nodes[0];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while node.firewalled() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "still firewalled 5 s after bootstrapping"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
 /// Test on_find_peer: server listens (self-announce), client finds.
 #[tokio::test]
 async fn rs_swarm_find_peer() -> Result<()> {

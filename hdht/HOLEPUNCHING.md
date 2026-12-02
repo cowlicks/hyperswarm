@@ -173,6 +173,44 @@ Leaving out either address rewrite, or answering a dropped message, fails its te
 routed case (no `peerAddress`, forward to the relay the server announced through) shares
 `PeerRouter` with the handshake relay and has no test of its own.
 
+### Slice C0: an honest server handshake (done)
+
+A Rust server used to say `Open` in every handshake and advertise the address it bound, so
+behind a NAT it told clients to dial an address they could not reach.
+
+- **The firewall check** (`src/firewall_check.rs`), a port of dht-rpc's `_checkIfFirewalled`.
+  Once the node has bootstrapped it asks up to 5 nodes, with `PING_NAT`, to reply to a pooled
+  socket that has never sent anything, at the node's external host. It is open if 3 of 5
+  replies get through (1 if it found fewer than 5 to ask). JS asks for the reply on its silent
+  server socket; Rust's main socket does all the talking and has mappings everywhere, so a
+  fresh pooled socket stands in. `Dht::firewalled()` reports the verdict, `true` until then.
+- **The server's handshake** says `Open` with the node's external address only when the
+  check passed and that address's port is the bound port (JS's `remoteAddress()`), and
+  `Unknown` otherwise. The bound address goes along unless it is a wildcard.
+- rpc's `Rpc::own_address()` exposes where other nodes see the main socket, and a `PING_NAT`
+  reply that arrives on the main socket no longer reaches a `todo!()`.
+
+**Left for later, on purpose:**
+
+- **The client's handshake still always says `Open`.** Told `Unknown`, a JS server waits for
+  the client to punch or reach it first rather than dialling it, and a Rust client has no
+  puncher until slice E; `js_discovers_rust_peers` broke when the client told the truth. Why
+  the Rust client's own packets did not get it accepted is not yet known; find out in slice E.
+- **No `holepunch` field yet.** A JS client given one starts punching, and the Rust server
+  drops holepunch rounds until slice E, so the client would time out where today it dials the
+  server directly. It goes in with slice E.
+- **The check runs once**, when rpc first reports itself bootstrapped. JS checks again on
+  stable ticks, so a fluke failure is not permanent there.
+- **Firewalled nodes still take up ids.** Whether to keep them ephemeral, as JS does, is a
+  separate decision.
+
+Tests: on `tapnat`, a node with a public address is open with its address, and nodes behind a
+port-restricted cone and a full cone are firewalled. Both NATs preserve ports, which is where
+a reply aimed at the main socket would wrongly get through; making the check do that fails both
+tests. Payload tests for firewalled, open, and open but port-remapped. On loopback, a node
+stops being firewalled after bootstrapping. In rpc, a `PING_NAT` reply goes to the port asked
+for, and one landing on the main socket no longer crashes the node.
+
 ### Slice D: the secure payload
 
 `SecurePayload` (`js/hyperdht/lib/secure-payload.js`), which is what makes the negotiation
