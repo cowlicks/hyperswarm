@@ -244,15 +244,50 @@ address, retrying unverified ones every fourth tick, up to 10 tries a second apa
 
 **The structural constraint.** JS runs these as detached background loops, commented "never
 throws so it is safe to run in the background". This project forbids that
-(`../CLAUDE.md`: no `tokio::spawn`; suspend by not polling). So the puncher has to be a
-poll-driven state machine hung off the DHT's existing `poll_next`, with time as a deadline it
-is asked about rather than a `sleep` it awaits. This is the single biggest design difference
-from the JS source and it wants deciding before any of the four cases is written, because all
-four sit inside it.
+(`../CLAUDE.md`: no `tokio::spawn`; suspend by not polling).
 
-Also needs the classifier wired to real sampling, which is the `autoSample` half slice A left
-out, and `NoisePayload.firewall` to stop being hardcoded `Firewall::Open` at `src/adht.rs:716`,
-`:983` and `:1604` and `src/next_router.rs:115`.
+**The design (decided 2026-12-01):**
+
+- **Punches reach a socket's holder directly.** rpc keeps holepunch datagrams in a per-socket
+  inbox, and `SocketRef::poll_holepunch` (over `Rpc::poll_holepunch`) takes them, driving the
+  node itself as a request future does. This replaced `RpcEvent::HolepunchDatagram`, which
+  only the node's own event loop saw: a client punching inside a `connect()` future would
+  otherwise hear nothing unless something else happened to be polling the node.
+- **The puncher is a state machine its owner polls** (`src/puncher.rs`): it owns its
+  `SocketRef` and a `tokio::time::Sleep` for the next probe round, and `poll_next` answers
+  punches, sends rounds as they fall due, and reports the first punch that gets through.
+  Nothing is spawned.
+- **Server side:** the node owns one puncher per pending holepunch in a map keyed by
+  holepunch id, polls them from its own `poll_next`, and answers `FROM_RELAY` rounds from
+  there once the puncher's NAT analysis is ready, as JS's `await p.analyze()` does.
+- **Client side:** the probe and punch rounds are a future that the `connect()` future awaits.
+- **The server connects its UDX stream to wherever the client's first UDX packet came
+  from,** as JS's server does through libudx's `firewall` hook. async-udx had no equivalent:
+  a half-open stream buffered early packets silently. It now has
+  `HalfOpenStreamHandle::poll_first_packet_from` (async-udx `901b74d`). The server's puncher therefore only answers punches and reports
+  nothing, as in JS. (A first version connected on the client's first *punch* instead, which
+  needed the client to answer the punch that reached it, a Rust-only step, and would not
+  have worked reliably for a JS client, which goes straight to UDX traffic.)
+- **Every interval is injectable** (`PunchTiming`), defaulting to JS's values.
+
+**Sub-slices:**
+
+| | What | Test |
+|---|---|---|
+| E1 | Per-socket holepunch inbox; `SocketRef::send_holepunch` (low TTL too); the puncher's consistent probe; in async-udx, a half-open stream's first sender | On `tapnat`: two port-restricted cones punch through to each other; two symmetric NATs give up; unverified addresses still get through on rounds 4 and 8. In async-udx: a half-open stream learns its first sender, connects to it, and reads what came before |
+| E2 | Server side: a puncher and `SecurePayload` per pending holepunch, the `holepunch` field in the handshake when firewalled, `FROM_RELAY` answered, fast mode, the UDX stream connected on the first punch | Unit tests on the round handling; on `tapnat` with a scripted client |
+| E3 | Client side: probe round, punch round, the UDX stream on the puncher's socket; an honest client handshake | On `tapnat`: Rust client and Rust server behind two cones, through a public relay |
+| E4 | Interop and leftovers: JS client to Rust server and back; re-running the firewall check | `rusty_nodejs_repl` tests |
+
+Progress: **E1 done.** Negative controls: a server that never probes leaves the client
+unreached, never sending to unverified addresses fails the unverified test, and in
+async-udx, not waking the waiter fails the first-sender test.
+
+The async-udx change is async-udx `901b74d`, on its `main`, which swarm builds against through
+`[patch.crates-io]`. (While it was on a branch, a local, uncommitted `.cargo/config.toml` with
+`paths = [..]` pointed both this workspace's `udx` and `tapnat`'s at that worktree, since
+`[patch]` cannot reach `tapnat`'s path dependency. Worth knowing for the next async-udx change.) Not yet
+ported: JS's `_reopen` (re-rolling an unstable socket, mostly for mobile networks).
 
 ### Slice F: cases Consistent + Random both ways
 

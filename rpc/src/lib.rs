@@ -88,6 +88,10 @@ use self::{
 pub use crate::io::Tid;
 
 /// The publicly available hyperswarm DHT addresses
+/// How many holepunch datagrams an attached socket keeps for its holder. See
+/// [`Rpc::poll_holepunch`].
+const HOLEPUNCH_INBOX_LEN: usize = 64;
+
 pub const DEFAULT_BOOTSTRAP: [&str; 3] = [
     "node1.hyperdht.org:49737",
     "node2.hyperdht.org:49737",
@@ -368,6 +372,9 @@ pub struct RpcInner {
     bootstrap_query: Option<QueryId>,
     pending_queries: BTreeMap<QueryId, Sender<Arc<QueryResult>>>,
     pending_bootstrap: Option<Sender<Arc<Bootstrapped>>>,
+    /// Holepunch datagrams that got through to each attached socket, oldest first, waiting
+    /// for whoever holds the socket to take them with [`Rpc::poll_holepunch`].
+    holepunch_inboxes: BTreeMap<SocketId, VecDeque<SocketAddr>>,
     pending_query_streams: BTreeMap<QueryId, mpsc::Sender<Arc<InResponse>>>,
 }
 
@@ -432,6 +439,7 @@ impl Rpc {
     pub fn attach_socket(&self, socket: udx::UdxSocket) -> SocketId {
         let mut inner = self.inner.lock().unwrap();
         let id = inner.io.attach_socket(socket);
+        inner.holepunch_inboxes.insert(id, VecDeque::new());
         // A task parked on this node has to poll it again to start reading the new socket.
         inner.wakers.wake_all();
         id
@@ -447,9 +455,32 @@ impl Rpc {
     /// If `socket` is [`SocketId::MAIN`].
     pub fn detach_socket(&self, socket: SocketId) {
         let mut inner = self.inner.lock().unwrap();
+        inner.holepunch_inboxes.remove(&socket);
         for tid in inner.io.detach_socket(socket) {
             // Dropping the sender is what fails the request's future.
             inner.pending_requests.remove(&tid);
+        }
+    }
+
+    /// The next sender whose holepunch datagram got through to `socket`, an attached socket.
+    /// See [`Incoming::Holepunch`].
+    ///
+    /// Drives the node while it waits, like a request future, so the holder of a socket hears
+    /// its punches whether or not anything is consuming the node's events. `None` once the
+    /// socket is detached, or for one that was never attached (including the main socket,
+    /// where holepunches are dropped).
+    pub fn poll_holepunch(
+        &self,
+        socket: SocketId,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<SocketAddr>> {
+        let mut inner = self.inner.lock().unwrap();
+        Pin::new(&mut *inner).poll_engine(cx);
+        match inner.holepunch_inboxes.get_mut(&socket) {
+            None => Poll::Ready(None),
+            Some(inbox) => inbox
+                .pop_front()
+                .map_or(Poll::Pending, |from| Poll::Ready(Some(from))),
         }
     }
     pub fn is_bootstrapped(&self) -> bool {
@@ -1197,6 +1228,7 @@ impl RpcInner {
             bootstrap_query: None,
             pending_queries: Default::default(),
             pending_bootstrap: Default::default(),
+            holepunch_inboxes: Default::default(),
             pending_query_streams: Default::default(),
         };
 
@@ -1364,7 +1396,17 @@ impl RpcInner {
                     trace!(from =? from, "ignoring a holepunch datagram on the main socket");
                     return Ok(None);
                 }
-                return Ok(Some(RpcEvent::HolepunchDatagram { socket, from }));
+                // Kept for the socket's holder, who takes them with `Rpc::poll_holepunch`
+                // whether or not anyone is consuming the node's events. A punch only has to
+                // get through once, so a holder that has fallen far behind loses the oldest.
+                if let Some(inbox) = self.holepunch_inboxes.get_mut(&socket) {
+                    if inbox.len() == HOLEPUNCH_INBOX_LEN {
+                        inbox.pop_front();
+                    }
+                    inbox.push_back(from);
+                    self.wakers.wake_all();
+                }
+                return Ok(None);
             }
         }
         Ok(None)
@@ -1946,9 +1988,6 @@ impl RpcInner {
 
 #[derive(Debug)]
 pub enum RpcEvent {
-    /// A holepunch datagram arrived on an attached socket: a packet from `from` got through
-    /// to `socket`. See [`Incoming::Holepunch`]. Never raised for the main socket.
-    HolepunchDatagram { socket: SocketId, from: SocketAddr },
     /// Result wrapping an incomming Request
     /// Only emits Ok on custom/external commands. Errs on any request error (custom or non-custom)
     CustomRequest(CustomCommandRequest),

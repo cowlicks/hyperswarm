@@ -35,6 +35,7 @@ mod nat;
 mod nat_sampler;
 mod next_router;
 mod persistent;
+mod puncher;
 mod secure_payload;
 mod server;
 mod socket_pool;

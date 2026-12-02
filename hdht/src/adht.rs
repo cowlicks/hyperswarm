@@ -1281,9 +1281,6 @@ impl Stream for DhtInner {
             };
             match event {
                 dht_rpc::RpcEvent::CustomRequest(request) => self.on_request(request)?,
-                // Nothing holds an attached socket yet. The socket pool will hand these to
-                // whoever does.
-                dht_rpc::RpcEvent::HolepunchDatagram { .. } => {}
                 dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
                 // JS checks as part of bootstrapping, once it has nodes to ask.
                 dht_rpc::RpcEvent::Bootstrapped(_) => {

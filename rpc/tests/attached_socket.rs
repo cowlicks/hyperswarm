@@ -164,22 +164,48 @@ async fn detaching_fails_requests_still_in_flight() -> Result<()> {
 /// owns the socket can tell its punch has landed.
 #[tokio::test]
 async fn a_holepunch_on_an_attached_socket_is_reported() -> Result<()> {
-    let mut node = bootstrapper().await?;
+    // Nothing consumes the node's events here: the socket's holder hears its punches anyway.
+    let node = bootstrapper().await?;
     let attached = UdxSocket::bind("127.0.0.1:0")?;
     let attached_addr = attached.local_addr()?;
     let socket = node.attach_socket(attached);
+    let other = node.attach_socket(UdxSocket::bind("127.0.0.1:0")?);
 
     let puncher = UdxSocket::bind("127.0.0.1:0")?;
     puncher.send(attached_addr, &[0]);
 
-    let event = tokio::time::timeout(Duration::from_secs(1), next_notable_event(&mut node))
-        .await
-        .expect("the holepunch was never reported");
-    let RpcEvent::HolepunchDatagram { socket: on, from } = event else {
-        panic!("expected a holepunch, got {event:?}");
+    // The deadline checked first: `timeout` polls the waiting future again when it expires,
+    // which would hide a missing wake-up behind the delay.
+    let from = tokio::select! {
+        biased;
+        () = tokio::time::sleep(Duration::from_millis(500)) => {
+            panic!("the holepunch never woke the socket's holder")
+        }
+        from = std::future::poll_fn(|cx| node.poll_holepunch(socket, cx)) => from,
     };
-    assert_eq!(on, socket, "reported against the wrong socket");
-    assert_eq!(from, puncher.local_addr()?, "reported the wrong sender");
+    assert_eq!(
+        from,
+        Some(puncher.local_addr()?),
+        "reported the wrong sender"
+    );
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(node.poll_holepunch(other, cx)))
+            .await
+            .is_pending(),
+        "reported on a socket it did not reach"
+    );
+    Ok(())
+}
+
+/// A detached socket has nothing more to report, and says so rather than waiting forever.
+#[tokio::test]
+async fn a_detached_socket_reports_no_more_holepunches() -> Result<()> {
+    let node = bootstrapper().await?;
+    let socket = node.attach_socket(UdxSocket::bind("127.0.0.1:0")?);
+    node.detach_socket(socket);
+    let polled =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(node.poll_holepunch(socket, cx))).await;
+    assert_eq!(polled, std::task::Poll::Ready(None));
     Ok(())
 }
 
@@ -282,11 +308,11 @@ async fn a_timeout_on_an_attached_socket_leaves_the_routing_table_alone() -> Res
 /// Any external command will do: the node has no handler, so it just surfaces as an event.
 const MARKER_COMMAND: Command = Command::External(ExternalCommand(7));
 
-/// The next holepunch or incoming request, skipping the node's routine events.
+/// The next incoming request, skipping the node's routine events.
 async fn next_notable_event(node: &mut Rpc) -> RpcEvent {
     loop {
         match node.next().await {
-            Some(event @ (RpcEvent::HolepunchDatagram { .. } | RpcEvent::CustomRequest(_))) => {
+            Some(event @ RpcEvent::CustomRequest(_)) => {
                 return event;
             }
             Some(_) => continue,

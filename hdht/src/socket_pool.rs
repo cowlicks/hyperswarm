@@ -10,7 +10,12 @@
 //! `reusableSocket`, sent as `false` by every Rust payload. JS's own `acquire` never reuses a
 //! socket either.
 
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use dht_rpc::{Rpc, SocketFactory, SocketId, WeakRpc};
 use udx::UdxSocket;
@@ -93,7 +98,36 @@ impl SocketRef {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.socket.local_addr()
     }
+
+    /// The next sender whose holepunch datagram got through to this socket. `None` for the
+    /// main socket, where holepunches are dropped, and once the node is gone. See
+    /// [`Rpc::poll_holepunch`].
+    pub fn poll_holepunch(&self, cx: &mut Context<'_>) -> Poll<Option<SocketAddr>> {
+        match self.0.detach_from.as_ref().and_then(WeakRpc::upgrade) {
+            Some(rpc) => rpc.poll_holepunch(self.0.id, cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    /// Send a holepunch datagram to `to`. With `low_ttl`, it lives only long enough to open a
+    /// mapping in our own NAT, not to reach the other side's, which might otherwise take an
+    /// unsolicited packet as a reason to block us. JS's `holepunch(socket, addr, lowTTL)`.
+    pub fn send_holepunch(&self, to: SocketAddr, low_ttl: bool) {
+        let ttl = if low_ttl {
+            HOLEPUNCH_LOW_TTL
+        } else {
+            HOLEPUNCH_DEFAULT_TTL
+        };
+        self.0.socket.send_with_ttl(to, &HOLEPUNCH_DATAGRAM, ttl);
+    }
 }
+
+/// What a holepunch datagram carries: nothing that matters, it only has to get through.
+const HOLEPUNCH_DATAGRAM: [u8; 1] = [0];
+/// JS's `HOLEPUNCH_TTL`.
+const HOLEPUNCH_LOW_TTL: u8 = 5;
+/// JS's `DEFAULT_TTL`.
+const HOLEPUNCH_DEFAULT_TTL: u8 = 64;
 
 struct Attachment {
     socket: UdxSocket,
