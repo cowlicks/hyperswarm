@@ -29,6 +29,7 @@ use tokio::sync::oneshot::error::RecvError;
 use crate::cenc::HandshakeSteps;
 
 mod cenc;
+mod client_holepunch;
 mod crypto;
 mod firewall_check;
 mod nat;
@@ -127,6 +128,10 @@ pub enum Error {
     /// Failed to connect
     #[error("Failed to connect")]
     ConnectionFailed,
+    /// A holepunch could not be completed. JS names these `HOLEPUNCH_ABORTED`,
+    /// `REMOTE_ABORTED`, `HOLEPUNCH_PROBE_TIMEOUT` and so on; the message says which.
+    #[error("Holepunch failed: {0}")]
+    HolepunchFailed(String),
     /// Received bad request from a peer
     // TODO maybe make multiple variants that can pass up the error
     #[error("Received bad data from a peer: {0}")]

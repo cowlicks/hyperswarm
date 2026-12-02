@@ -201,6 +201,24 @@ impl Connection {
     pub fn set_step(&self, step: ConnStep) {
         w!(self).step = step;
     }
+    /// Move a connection that is not connected yet onto `socket`. A holepunching client only
+    /// learns it has to punch from the server's handshake reply, by which point its
+    /// connection waits on the main socket; the punch, and so the stream, has to use a socket
+    /// of its own. The stream keeps its local id.
+    pub(crate) fn move_to(&self, socket: &SocketRef) -> Result<(), Error> {
+        let mut inner = self.inner.write().unwrap();
+        if !matches!(inner.step, ConnStep::Start(_)) {
+            return Err(Error::PeerHandshakeFailed(
+                "only a connection that is not connected yet can move".into(),
+            ));
+        }
+        let half_open = socket.socket().create_stream(inner.udx_local_id)?;
+        // Dropping the old handle takes its entry off the old socket.
+        inner.step = ConnStep::Start(half_open);
+        inner.socket = socket.clone();
+        Ok(())
+    }
+
     /// Where the first UDX packet for this connection came from, while it is not connected
     /// yet. A holepunching server connects to wherever the client's traffic comes from, as
     /// JS's does through libudx's `firewall` hook. An error once connected.

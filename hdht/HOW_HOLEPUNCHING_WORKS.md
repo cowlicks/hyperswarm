@@ -266,19 +266,30 @@ As of 2026-12-01 (see [`HOLEPUNCHING.md`](HOLEPUNCHING.md) for the plan):
 **Done.** The socket analysis (`src/nat.rs`) and its sampler (`src/nat_sampler.rs`), the socket
 pool (`src/socket_pool.rs`), sending and receiving rpc traffic on pooled sockets, routing
 holepunch datagrams to their socket, the `HolepunchPayload` wire format, relaying holepunch
-rounds, the firewall check (`src/firewall_check.rs`), whose verdict a server's handshake
-now reports as `OPEN` or `UNKNOWN`, and sealing the `HolepunchPayload` (`src/secure_payload.rs`).
+rounds, the firewall check (`src/firewall_check.rs`), whose verdict both ends' handshakes
+report as `OPEN` or `UNKNOWN`, sealing the `HolepunchPayload` (`src/secure_payload.rs`), and
+punching itself for **Consistent + Consistent**: the puncher (`src/puncher.rs`), the server's
+side (`src/server_holepunch.rs`) and the client's (`src/client_holepunch.rs`). Two Rust
+peers behind port-restricted cone NATs connect on `tapnat`.
 
 **Different from JS, and why it matters:**
 
-- A Rust *client* still says `OPEN` in its handshake, whatever the check found: told
-  `UNKNOWN`, a JS server waits for a punch, and a Rust client cannot punch yet.
+- Random NATs are not handled: a pair with a random NAT on either side gives up (slices F
+  and G). Neither is `_reopen`, which swaps an unstable socket for another.
+- **The two sides agree on when to punch more narrowly than JS.** A Rust server punches only
+  when it offered relays, the client is not `OPEN`, and the handshake came through a relay;
+  a Rust client punches only in the mirror-image case, and dials otherwise. JS's server also
+  punches with no relays to offer, and still hears a client that dials its main socket,
+  because libudx routes a stream's packets by id on every socket. Ours waits on the
+  puncher's socket alone. The table and the libudx references are in `HOLEPUNCHING.md`,
+  slice E3.
+- **Nothing is sent on a connection until something polls it.** A JS secret stream writes its
+  header as soon as it connects. A JS server that is `OPEN`, or a Rust server that punched,
+  waits for the client's first packet, so a Rust client must use (poll) its connection for
+  it to be accepted. Every real application does.
 - The firewall check asks for its replies on a fresh pooled socket rather than on the main
   socket, which has mappings everywhere. See the next point. It runs once, after
   bootstrapping, where JS checks again from time to time.
-- A Rust server never sends `holepunch` info, so a JS client never tries to punch to it. A
-  Rust node relays holepunch rounds between other peers, but as the server it drops them,
-  since it has no puncher yet.
 - A Rust node behind a NAT takes up a node id as soon as other nodes agree on where they see
   it, so it enters routing tables. A JS node stays ephemeral until it passes the firewall
   test.
