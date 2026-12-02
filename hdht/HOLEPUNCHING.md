@@ -313,42 +313,46 @@ once if the server is not sure of its NAT yet or sent no token, then a punch rou
 its own relay carrying its token and echoing the server's, then the consistent probe. It
 connects to wherever the server's punch came from. On failure it sends an `ABORTED` round.
 
-**When each side punches: a deliberate difference from JS.**
+**When each side punches: as JS.** The server punches when it is firewalled, the client is not
+`OPEN`, and the handshake was relayed (`server.js:376-417`); the client when the server is not
+`OPEN` and offered relays and the client is not `OPEN` itself (`connect.js:201-275`). Otherwise
+the server dials the client, and the client dials the server. Two small differences remain:
+an `OPEN` JS client waits for the server to dial it where a Rust one dials too, and JS gives up
+on a server it can neither reach nor punch to (`CANNOT_HOLEPUNCH`) where Rust dials anyway.
+JS's LAN shortcut is not ported.
 
-| | JS | Rust |
-|---|---|---|
-| Server punches when | it is firewalled, the client is not `OPEN`, and the handshake was relayed (`server.js:376-417`; the LAN shortcut aside) | the same, **and it offered at least one relay** |
-| Client punches when | the server is not `OPEN`, the server offered relays (or the handshake was not relayed), and the client is not `OPEN` itself (`connect.js:201-275`) | the server is not `OPEN` and offered relays, the client is not `OPEN`, **and the handshake was relayed** |
-| Otherwise | the server dials the client; an `OPEN` client waits for that dial; a client facing an `OPEN` or relay-less server dials it | both dial |
-
-JS can afford the looser rules because of how libudx routes packets. Every socket of a udx
-instance looks streams up in one table shared by the instance (`udx.c:1928`,
-`socket->streams_by_id = &(udx->streams_by_id)`), so a packet arriving on *any* socket finds
-its stream by id, and a stream's `firewall` hook decides whether to take a packet that came in
+These rules only work because a connection waiting on one socket still hears traffic on
+another. libudx gives every socket of a udx instance one stream table (`udx.c:1928`,
+`socket->streams_by_id = &(udx->streams_by_id)`): a packet arriving on any socket finds its
+stream by id, and the stream's `firewall` hook decides whether to take a packet that came in
 on a socket other than its own (`udx.c:1043-1056`). So a JS server punching from a pooled
-socket still hears a client that dialled its main socket, and a JS client punching still hears
-a server that dialled it directly. async-udx keeps a stream table per socket. A Rust stream
-waiting on the puncher's socket never sees what arrives on the main one, so the two sides must
-agree up front on which socket the connection will use. A first version used JS's rules: a
-server with no relays yet punched while the client dialled its main socket, and the two never
-met (`rsrsrs_relay_connection_flow` hung).
+socket still hears a client that dialled its main socket, and a JS client mid-punch still
+hears a server that dialled it directly. async-udx kept a table per socket, so E3 first
+narrowed the rules (punch only with relays offered and a relayed handshake) after JS's rules
+hung `rsrsrs_relay_connection_flow`. async-udx branch `shared-stream-table` added a shared
+table for half-open streams (`UdxSocket::share_streams_with`), the socket a first packet
+arrived on (`FirstPacket::arrived_on`), and `HalfOpenStreamHandle::connect_on`. Every pooled
+socket shares the main socket's table. A server connects on whichever socket the client's
+first packet arrived on, and a punching client also connects if the server's traffic reaches
+it first, as JS's client does through its `firewall` hook. Only half-open streams are shared;
+a connected stream takes packets on its own socket alone, which is all JS's punching needs.
 
-The cases the narrower rules give up: a JS client that punches without a relayed handshake,
-and a Rust server with no relays yet whose client cannot be dialled. Matching JS exactly would
-mean an instance-wide stream table in async-udx, with a hook for packets that arrive on
-another socket.
-
-**Nothing is sent on a connection until it is polled.** A JS stream writes its header the
-moment it connects. A Rust server that punched, or a JS server that is reachable, waits for
-the client's first packet, so the client's application has to poll its connection. Two tests
-dropped connections unread and relied on the client claiming `Open` (so the server dialled
-it); `js_discovers_rust_peers` now reads its connections, and the end-to-end test sends as
-soon as it connects.
+**A stream sends its setup message as it connects.** A JS secret stream writes its header the
+moment it connects; a Rust connection used to send nothing until the application polled it.
+A peer that waits for our first packet (a reachable JS server, or either side of a
+holepunch) then never heard from a client that awaited the server before talking. That hung
+`rsrsrs_relay_connection_flow` again under JS's rules, and two tests had been working around
+it. `Connection::connect_on` now flushes once with a no-op waker as it connects, which only
+queues anything incoming, and the tests are back to their natural order: the original
+`js_discovers_rust_peers`, which drops its connections unread, passes again.
 
 Tests (`tapnat`, five public hyperdht nodes): two peers behind port-restricted cones connect
-by punching and exchange data both ways (about 7 s with JS's 1 s intervals); behind two
-symmetric NATs `connect` fails rather than hanging. Making the client dial instead of punch
-fails both. Making the client skip its probe does not: its low-TTL session toward the
+by punching and exchange data both ways, the server accepting before the client says anything
+(about 7 s with JS's 1 s intervals); behind two symmetric NATs `connect` fails rather than
+hanging. Making the client dial instead of punch fails both; dropping the flush on connect
+fails the first, `js_discovers_rust_peers` and `rsrsrs_relay_connection_flow`. At the
+handlers, a client that dials the main socket still reaches a connection waiting on the
+puncher's. Making the client skip its probe does not: its low-TTL session toward the
 server's puncher already opens its NAT for the server's probe, so the two probes are
 redundant in this case, as in JS.
 

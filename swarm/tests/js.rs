@@ -109,23 +109,14 @@ await swarm.flush();  // Wait for announce to complete
         .await?;
 
     // Rust: Discover the JS peer
-    let rust_swarm = Swarm::new(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
-    let mut connections = rust_swarm.connections();
+    let mut rust_swarm = Swarm::new(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
     rust_swarm.join(topic.into(), JoinOpts::Client);
     rust_swarm.flush().await?;
 
-    // Read every connection, as an application would. Until a connection is polled nothing
-    // is sent on it, not even the stream header: a JS stream writes its header the moment it
-    // connects, and a JS server that is reachable waits for the client's first packet before
-    // it counts a peer. This test used to drop the connections unread, and only passed
-    // because the Rust client claimed to be reachable, so the JS server dialled it.
     tokio::spawn(async move {
-        let mut open = futures::stream::SelectAll::new();
         loop {
-            tokio::select! {
-                Some(Ok(event)) = connections.next() => open.push(event.connection),
-                Some(_) = open.next(), if !open.is_empty() => {}
-            }
+            wait!(100);
+            _ = rust_swarm.next().await;
         }
     });
     // Wait for discovery

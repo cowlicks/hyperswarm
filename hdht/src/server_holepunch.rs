@@ -34,6 +34,7 @@ use crate::{
     next_router::connection::Connection,
     puncher::{Puncher, RemoteAddress},
     secure_payload::SecurePayload,
+    socket_pool::SocketRef,
 };
 
 /// How long a pending holepunch waits for the client to start punching. JS's
@@ -71,6 +72,8 @@ pub(crate) struct PendingHolepunch {
     udx_remote_id: u32,
     listener: mpsc::Sender<Result<Connection>>,
     puncher: Puncher,
+    /// The node's main socket: the client's first packet may arrive there instead.
+    main_socket: SocketRef,
     /// Until the analysis of the puncher's socket is in.
     sampler: Option<NatSampler>,
     analysis: Option<Nat>,
@@ -96,6 +99,7 @@ impl PendingHolepunch {
         udx_remote_id: u32,
         listener: mpsc::Sender<Result<Connection>>,
         puncher: Puncher,
+        main_socket: SocketRef,
         sampler: NatSampler,
         payload: SecurePayload,
         remote_firewall: Firewall,
@@ -106,6 +110,7 @@ impl PendingHolepunch {
             udx_remote_id,
             listener,
             puncher,
+            main_socket,
             sampler: Some(sampler),
             analysis: None,
             payload,
@@ -147,8 +152,8 @@ impl PendingHolepunch {
             }
         }
 
-        match self.connection.poll_first_packet_from(cx) {
-            Poll::Ready(Ok(client)) => return Poll::Ready(self.connect(client)),
+        match self.connection.poll_first_packet(cx) {
+            Poll::Ready(Ok(first)) => return Poll::Ready(self.connect(first)),
             Poll::Ready(Err(error)) => {
                 warn!(id = self.id, %error, "server puncher: lost the half-open connection");
                 return Poll::Ready(Ended::GaveUp);
@@ -171,8 +176,21 @@ impl PendingHolepunch {
         Poll::Pending
     }
 
-    fn connect(&self, client: SocketAddr) -> Ended {
-        if let Err(error) = self.connection.connect(client, self.udx_remote_id) {
+    /// Connect to the client on the socket its first packet came in on: the puncher's, if
+    /// the punch worked, or the main one, if the client dialled us there.
+    fn connect(&self, first: udx::FirstPacket) -> Ended {
+        let client = first.from;
+        let socket = [self.puncher.socket(), &self.main_socket]
+            .into_iter()
+            .find(|socket| socket.socket().id() == first.arrived_on);
+        let Some(socket) = socket else {
+            warn!(id = self.id, %client, "server puncher: the client's first packet came in on a socket we do not know");
+            return Ended::GaveUp;
+        };
+        if let Err(error) = self
+            .connection
+            .connect_on(socket, client, self.udx_remote_id)
+        {
             warn!(id = self.id, %error, "server puncher: could not connect to the client");
             return Ended::GaveUp;
         }

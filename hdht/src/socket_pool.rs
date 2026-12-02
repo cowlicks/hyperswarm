@@ -42,6 +42,10 @@ impl SocketPool {
     #[allow(dead_code)]
     pub fn acquire(&self) -> io::Result<SocketRef> {
         let socket = self.socket_factory.make_socket()?;
+        // A connection waiting half-open on this socket also hears packets that reach the
+        // main socket, as libudx's one stream table per instance gives JS: a holepunching
+        // peer may be reached on either.
+        socket.share_streams_with(&self.rpc.socket());
         let id = self.rpc.attach_socket(socket.clone());
         Ok(SocketRef(Arc::new(Attachment {
             socket,

@@ -46,7 +46,7 @@ use crate::{
     request_announce_or_unannounce_value,
     secure_payload::{SecurePayload, holepunch_secret},
     server_holepunch::{HolepunchRound, PendingHolepunch},
-    socket_pool::SocketPool,
+    socket_pool::{SocketPool, SocketRef},
 };
 
 #[derive(Debug)]
@@ -1024,7 +1024,6 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         let (firewall, addresses) = self.handshake_firewall_and_addresses()?;
         // A firewalled server offers to punch, as JS's does whenever it has no reachable
         // address (`server.js`, `holepunch: ourRemoteAddr ? null : { id, relays }`).
-        let offers_relays = !relays.is_empty();
         let holepunch_id = (firewall != Firewall::Open).then(|| {
             let id = self.next_holepunch_id;
             self.next_holepunch_id = self.next_holepunch_id.wrapping_add(1);
@@ -1095,14 +1094,11 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 )));
             }
         };
-        // Punch unless the client can be reached as it is, or reached us without a relay
-        // (JS's `if (remotePayload.firewall === FIREWALL.OPEN || direct)` in `server.js`), or
-        // we had no relays to offer, in which case the client dials us. JS punches even then,
-        // but it can afford to: libudx routes a stream's packets by id on every socket, so its
-        // server still hears a client that dialled the main socket. Ours waits on the
-        // puncher's socket alone, and would never hear it.
+        // Punch unless the client can be reached as it is, or reached us without a relay. JS's
+        // `if (remotePayload.firewall === FIREWALL.OPEN || direct)` in `server.js`. A client
+        // that dials us instead, say because we had no relays to offer, still gets through:
+        // the connection waits half-open in a table the main socket shares.
         if let Some(id) = holepunch_id
-            && offers_relays
             && remote_payload.firewall != Firewall::Open
             && php.mode == HandshakeSteps::FromRelay
         {
@@ -1215,6 +1211,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             udx_remote_id,
             listener,
             Puncher::new(socket.clone(), Role::Responder, self.punch_timing),
+            self.socket_pool.main(),
             NatSampler::new(self.rpc.clone(), socket, true),
             SecurePayload::new(holepunch_secret(&handshake_hash)),
             remote_firewall,
@@ -1534,6 +1531,7 @@ enum HandshakeState {
         /// keeps behind a lock; it is only reached through `&mut self`, so never locked.
         punch: Pin<Box<dyn Future<Output = Result<SocketAddr>> + Send + Sync>>,
         udx_remote_id: u32,
+        puncher_socket: SocketRef,
     },
 }
 
@@ -1541,7 +1539,9 @@ impl Future for PeerHandshake {
     type Output = Result<Connection>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let resp = match &mut self.state {
+        // Borrowed field by field: through the `Pin`, `self.state` would borrow all of it.
+        let this = &mut *self;
+        let resp = match &mut this.state {
             HandshakeState::AwaitingReply(request) => match Pin::new(request).poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
@@ -1550,16 +1550,31 @@ impl Future for PeerHandshake {
             HandshakeState::Punching {
                 punch,
                 udx_remote_id,
+                puncher_socket,
             } => {
                 let udx_remote_id = *udx_remote_id;
-                return match punch.as_mut().poll(cx) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                    Poll::Ready(Ok(server)) => {
-                        self.connection.connect(server, udx_remote_id)?;
-                        Poll::Ready(Ok(self.connection.clone()))
-                    }
+                let puncher_socket = puncher_socket.clone();
+                // The server may reach us before any punch does, say by dialling us directly;
+                // connect to it then, as JS's client does through its stream's `firewall` hook.
+                if let Poll::Ready(Ok(first)) = this.connection.poll_first_packet(cx) {
+                    let main = this.socket_pool.main();
+                    let socket = if first.arrived_on == puncher_socket.socket().id() {
+                        puncher_socket
+                    } else {
+                        main
+                    };
+                    debug!(server = %first.from, "client: the server reached us first, connecting");
+                    this.connection
+                        .connect_on(&socket, first.from, udx_remote_id)?;
+                    return Poll::Ready(Ok(this.connection.clone()));
+                }
+                let punched = match punch.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(outcome) => outcome?,
                 };
+                this.connection
+                    .connect_on(&puncher_socket, punched, udx_remote_id)?;
+                return Poll::Ready(Ok(this.connection.clone()));
             }
         };
 
@@ -1577,25 +1592,24 @@ impl Future for PeerHandshake {
             .expect("TODO response SHOULD have udx_info")
             .id as u32;
         // Punch to a server that is not reachable as it is and offers relays to punch through,
-        // when we are not reachable either and came through a relay: the same cases in which a
-        // Rust server punches back. Dial anything else. JS's `holepunch()` in `connect.js`,
-        // where an open client instead waits for the server to dial it, which a Rust server
-        // does.
-        if phs.relayed
-            && !self.reachable
+        // when we are not reachable either. JS's `holepunch()` in `connect.js`. Dial anything
+        // else: JS's open client instead waits for the server to dial it, and JS gives up on a
+        // server it cannot reach or punch to (`CANNOT_HOLEPUNCH`); dialling covers both.
+        if !self.reachable
             && np.firewall != Firewall::Open
             && let Some(info) = np.holepunch.clone().filter(|info| !info.relays.is_empty())
             && let SocketAddr::V4(client_relay) = resp.peer.addr
         {
             debug!(server_address = %phs.server_address, %client_relay, id = info.id, "client: PEER_HANDSHAKE answered, punching");
+            // The connection stays half-open where it is; the puncher's socket shares its
+            // stream table, so it can connect there.
             let socket = self.socket_pool.acquire()?;
-            self.connection.move_to(&socket)?;
             let handshake_hash = self.connection.handshake_hash().ok_or_else(|| {
                 Error::PeerHandshakeFailed("the handshake is not complete after the reply".into())
             })?;
             let rounds = ClientHolepunch {
                 rpc: self.rpc.clone(),
-                socket,
+                socket: socket.clone(),
                 payload: SecurePayload::new(holepunch_secret(&handshake_hash)),
                 info,
                 target: self.target,
@@ -1607,6 +1621,7 @@ impl Future for PeerHandshake {
             self.state = HandshakeState::Punching {
                 punch: Box::pin(rounds.run()),
                 udx_remote_id,
+                puncher_socket: socket,
             };
             return self.poll(cx);
         }
@@ -2559,6 +2574,7 @@ mod test {
             CLIENT_UDX_ID,
             tx,
             Puncher::new(socket.clone(), Role::Responder, timing),
+            server.socket_pool.main(),
             NatSampler::new(server.rpc.clone(), socket, true),
             crate::secure_payload::SecurePayload::new(SHARED_SECRET),
             Firewall::Consistent,
@@ -2805,6 +2821,31 @@ mod test {
         Ok(())
     }
 
+    /// A client that dials the main socket rather than punching, say because the server had no
+    /// relays to offer, still reaches the connection waiting on the puncher's socket: the two
+    /// share a stream table, as libudx's sockets do.
+    #[tokio::test]
+    async fn a_client_that_dials_the_main_socket_still_connects() -> Result<()> {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let mut setup = server_with_pending_holepunch().await?;
+        let main_addr = setup.server.local_addr()?;
+        let client = udx::UdxSocket::bind("127.0.0.1:0")?;
+        let mut client_stream = client.connect(main_addr, CLIENT_UDX_ID, SERVER_UDX_ID)?;
+        client_stream.write_all(b"to the main socket").await?;
+
+        let connections = &mut setup.connections;
+        let server = &mut setup.server;
+        let connection = tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_millis(500)) => panic!("never handed over"),
+            connection = connections.recv() => connection.expect("the listener is open")?,
+            _ = async { while server.next().await.is_some() {} } => unreachable!(),
+        };
+        assert!(connection.step_ready(), "connected");
+        Ok(())
+    }
+
     /// A handshake as a relay forwards it, from a client saying `firewall`.
     fn relayed_client_handshake(
         server: &DhtInner,
@@ -2846,8 +2887,7 @@ mod test {
     }
 
     /// A firewalled server punches for a client that cannot be reached as it is, and connects
-    /// straight to one that can, as JS's does; and with no relays to offer, it never punches,
-    /// since the client then dials it.
+    /// straight to one that can, as JS's does, relays to offer or not.
     #[tokio::test]
     async fn a_firewalled_server_punches_only_for_clients_that_need_it() -> Result<()> {
         let (mut server, keypair, _connections) = server().await?;
@@ -2889,8 +2929,11 @@ mod test {
             &relay,
             SocketId::MAIN,
         )?;
-        assert_eq!(server.pending_holepunches.len(), 1, "no relays, no punch");
-        assert_eq!(server.pending_connections.len(), 2, "dialled instead");
+        assert_eq!(
+            server.pending_holepunches.len(),
+            2,
+            "with no relays to offer it still punches, as JS's does; the client dials instead"
+        );
         Ok(())
     }
 }

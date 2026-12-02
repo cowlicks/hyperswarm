@@ -443,24 +443,18 @@ mod test {
             "precondition: neither is reachable"
         );
 
-        // The client talks as soon as it is connected, as an application would: its first
-        // packet is what tells the server where the client is. Until something polls a
-        // connection nothing is sent on it.
+        // The server accepts before the client says anything: the client's stream sends its
+        // setup message as it connects, as JS's does, and that first packet is what tells the
+        // server where the client is.
         let mut client_conn = tokio::time::timeout(
             Duration::from_secs(30),
             client.connect(server_keypair.public.clone(), None),
         )
         .await??;
-        let (sent, accepted) = tokio::time::timeout(
-            Duration::from_secs(30),
-            futures::future::join(
-                client_conn.send(b"hello from behind a NAT".into()),
-                listener.next(),
-            ),
-        )
-        .await?;
-        sent?;
-        let mut server_conn = accepted.expect("the listener is open")?;
+        let mut server_conn = tokio::time::timeout(Duration::from_secs(30), listener.next())
+            .await?
+            .expect("the listener is open")?;
+        client_conn.send(b"hello from behind a NAT".into()).await?;
         let Some(CipherEvent::Message(msg)) = server_conn.next().await else {
             panic!("the server should hear the client");
         };

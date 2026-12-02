@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{Arc, RwLock, Weak},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use async_compat::Compat;
@@ -73,15 +73,33 @@ impl ConnectionInner {
     }
 
     fn connect(&mut self, addr: SocketAddr, remote_id: u32) -> Result<(), Error> {
+        let socket = self.socket.clone();
+        self.connect_on(&socket, addr, remote_id)
+    }
+
+    fn connect_on(
+        &mut self,
+        socket: &SocketRef,
+        addr: SocketAddr,
+        remote_id: u32,
+    ) -> Result<(), Error> {
         let ConnStep::Start(half_stream) = replace(&mut self.step, ConnStep::Failed) else {
             todo!()
         };
-        let stream = half_stream.connect(addr, remote_id)?;
+        let stream = half_stream.connect_on(socket.socket(), addr, remote_id)?;
+        self.socket = socket.clone();
 
         let framed_udx_stream = Uint24LELengthPrefixedFraming::new(Compat::new(stream.clone()));
         self.handshake_set_io(Box::new(framed_udx_stream));
         self.udx_stream = Some(stream);
         self.step = ConnStep::Ready;
+        // Send what the handshake left queued, the secret stream's setup message, now rather
+        // than at the application's first poll: JS's stream writes it the moment it connects,
+        // and a peer waiting for our first packet (a JS server that is reachable, or either
+        // side of a holepunch) hears nothing from us until it does. Flushing only queues what
+        // arrives meanwhile, so the application misses nothing; the no-op waker means nothing
+        // waits on it, and whatever udx cannot take yet goes at the next poll.
+        let _ = Pin::new(&mut self.handshake).poll_flush(&mut Context::from_waker(Waker::noop()));
         Ok(())
     }
 }
@@ -201,37 +219,36 @@ impl Connection {
     pub fn set_step(&self, step: ConnStep) {
         w!(self).step = step;
     }
-    /// Move a connection that is not connected yet onto `socket`. A holepunching client only
-    /// learns it has to punch from the server's handshake reply, by which point its
-    /// connection waits on the main socket; the punch, and so the stream, has to use a socket
-    /// of its own. The stream keeps its local id.
-    pub(crate) fn move_to(&self, socket: &SocketRef) -> Result<(), Error> {
-        let mut inner = self.inner.write().unwrap();
-        if !matches!(inner.step, ConnStep::Start(_)) {
-            return Err(Error::PeerHandshakeFailed(
-                "only a connection that is not connected yet can move".into(),
-            ));
-        }
-        let half_open = socket.socket().create_stream(inner.udx_local_id)?;
-        // Dropping the old handle takes its entry off the old socket.
-        inner.step = ConnStep::Start(half_open);
-        inner.socket = socket.clone();
-        Ok(())
-    }
-
-    /// Where the first UDX packet for this connection came from, while it is not connected
-    /// yet. A holepunching server connects to wherever the client's traffic comes from, as
-    /// JS's does through libudx's `firewall` hook. An error once connected.
-    pub(crate) fn poll_first_packet_from(
+    /// The first UDX packet for this connection while it is not connected yet: who sent it
+    /// and which socket it arrived on. A holepunching peer connects to wherever the other's
+    /// traffic comes from, on the socket it came in on, as JS's does through libudx's
+    /// `firewall` hook. Any socket that shares half-open streams with this connection's can
+    /// receive it (`udx::UdxSocket::share_streams_with`). An error once connected.
+    pub(crate) fn poll_first_packet(
         &self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<SocketAddr, Error>> {
+    ) -> Poll<Result<udx::FirstPacket, Error>> {
         match &self.inner.read().unwrap().step {
-            ConnStep::Start(half_open) => half_open.poll_first_packet_from(cx).map_err(Error::from),
+            ConnStep::Start(half_open) => half_open.poll_first_packet(cx).map_err(Error::from),
             ConnStep::Ready | ConnStep::Failed => Poll::Ready(Err(Error::PeerHandshakeFailed(
                 "the connection is no longer waiting for its first packet".into(),
             ))),
         }
+    }
+
+    /// Connect on `socket` rather than the one the connection was created on. It must share
+    /// half-open streams with that one, as every pooled socket shares the main socket's. The
+    /// connection then holds `socket`, keeping it attached for as long as it lives.
+    pub(crate) fn connect_on(
+        &self,
+        socket: &SocketRef,
+        addr: SocketAddr,
+        remote_id: u32,
+    ) -> Result<(), Error> {
+        self.inner
+            .write()
+            .unwrap()
+            .connect_on(socket, addr, remote_id)
     }
 
     pub fn connect(&self, addr: SocketAddr, remote_id: u32) -> Result<(), Error> {

@@ -276,17 +276,11 @@ peers behind port-restricted cone NATs connect on `tapnat`.
 
 - Random NATs are not handled: a pair with a random NAT on either side gives up (slices F
   and G). Neither is `_reopen`, which swaps an unstable socket for another.
-- **The two sides agree on when to punch more narrowly than JS.** A Rust server punches only
-  when it offered relays, the client is not `OPEN`, and the handshake came through a relay;
-  a Rust client punches only in the mirror-image case, and dials otherwise. JS's server also
-  punches with no relays to offer, and still hears a client that dials its main socket,
-  because libudx routes a stream's packets by id on every socket. Ours waits on the
-  puncher's socket alone. The table and the libudx references are in `HOLEPUNCHING.md`,
+- When each side punches now follows JS, except that an `OPEN` Rust client dials the server
+  rather than waiting to be dialled, and a client that can neither reach nor punch to a
+  server dials it anyway rather than giving up. It depends on async-udx sharing half-open
+  streams across a node's sockets, as libudx shares all of them; see `HOLEPUNCHING.md`,
   slice E3.
-- **Nothing is sent on a connection until something polls it.** A JS secret stream writes its
-  header as soon as it connects. A JS server that is `OPEN`, or a Rust server that punched,
-  waits for the client's first packet, so a Rust client must use (poll) its connection for
-  it to be accepted. Every real application does.
 - The firewall check asks for its replies on a fresh pooled socket rather than on the main
   socket, which has mappings everywhere. See the next point. It runs once, after
   bootstrapping, where JS checks again from time to time.
