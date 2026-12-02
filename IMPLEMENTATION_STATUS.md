@@ -104,7 +104,7 @@ DHT implementation that implements queries like lookup, announce, and unannounce
 
 ## Not Yet Implemented
 
-- [ ] `on_peer_holepunch()` - NAT traversal (todo!())
+- [ ] `on_peer_holepunch()` server role - NAT traversal (the relay role is done; a server drops holepunch rounds)
 - [ ] Holepunching for NAT traversal
 
 ## Test Coverage (hdht/tests/)

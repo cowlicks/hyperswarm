@@ -6,8 +6,7 @@ Living record. Update it as slices land. For how holepunching behaves, and what 
 
 ## Goal
 
-Replace `values::PEER_HOLEPUNCH => todo!()` (`src/adht.rs:414`) with a working UDP
-holepuncher, so two peers that are both behind NATs can reach each other directly instead of
+Give `on_peer_holepunch` (`src/adht.rs`) a working UDP holepuncher behind its server case, so two peers that are both behind NATs can reach each other directly instead of
 failing or relaying forever.
 
 Port of `js/hyperdht/lib/holepuncher.js`, `lib/nat.js`, `lib/router.js`'s `onpeerholepunch`,
@@ -147,25 +146,32 @@ their socket alive without the pool counting them. A connection holds a `SocketR
 the node keeps reading its socket. A half-open stream dropped unconnected used to leak its
 socket through a reference cycle; fixed in async-udx `3505b08`, which slice E depends on.
 
-### Slice C: the relay path
+### Slice C: the relay path (done)
 
-Replace the `todo!()` at `src/adht.rs:414`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
+Replaced the `todo!()` that `PEER_HOLEPUNCH` used to reach with `on_peer_holepunch`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
 has three cases and a node plays a different role in each:
 
 - `FromClient`, as **relay**: forward to `peerAddress` or the routed relay, as `FromRelay`.
 - `FromRelay`, as **server**: decrypt, consult the puncher, answer as `FromServer`. Needs
-  slices D and E, so this slice returns a clean error instead.
+  slices D and E, so for now it is dropped with a warning. JS sends nothing back when it
+  cannot answer either, so the client's request simply times out.
 - `FromServer`, as **relay**: reply to `peerAddress` as `Reply`.
 
 The two relay-role cases are pure routing with no decryption and no per-connection state, and
 they are near-clones of the existing `on_peer_handshake_as_relay` (`src/adht.rs:603`).
 
-Needs: `Holepunch`'s fields opened up, since they are private with no builder, the way
-`PeerHandshakePayload` already is.
+Anything else (a message that does not decode, `FromRelay` for a key the node does not listen
+on, `FromSecondRelay`, `Reply`, a hop missing the address it needs) is dropped without an
+answer, as JS does. Before this, any peer could take a node down with one holepunch message.
 
-Also closes a robustness hole worth having on its own: today any peer can take a node's
-process down by sending one holepunch message. Tracked separately in `../../TODO.md`
-alongside the neighbouring `x => todo!("{x}")` catch-all.
+Progress: **done.** `Holepunch`'s fields are public (no builder: a struct literal is as
+short). Tests: the envelope against golden bytes from the JS encoder (`cenc.rs`); in
+`adht.rs`, a `FromClient` round reaches the named server as `FromRelay` with the client's
+address and tid, a `FromServer` round reaches the client as a `Reply` with the server's
+address, every drop case sends nothing, and a server drops a round it cannot answer yet.
+Leaving out either address rewrite, or answering a dropped message, fails its test. The
+routed case (no `peerAddress`, forward to the relay the server announced through) shares
+`PeerRouter` with the handshake relay and has no test of its own.
 
 ### Slice D: the secure payload
 

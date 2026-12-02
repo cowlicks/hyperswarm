@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     future::Future,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{SocketAddr, SocketAddrV4, ToSocketAddrs},
     pin::Pin,
     sync::{
         Arc, RwLock,
@@ -29,8 +29,8 @@ use tracing::{debug, error, info, instrument, trace, warn};
 use crate::{
     DEFAULT_BOOTSTRAP, Error, Keypair, Result, Server,
     cenc::{
-        AnnounceRequestValue, Firewall, HandshakeSteps, NoisePayload, NoisePayloadBuilder,
-        PeerHandshakePayload, PeerHandshakePayloadBuilder, UdxInfoBuilder,
+        AnnounceRequestValue, Firewall, HandshakeSteps, Holepunch, NoisePayload,
+        NoisePayloadBuilder, PeerHandshakePayload, PeerHandshakePayloadBuilder, UdxInfoBuilder,
     },
     commands,
     crypto::PublicKey,
@@ -227,7 +227,7 @@ impl Dht {
     ///
     /// Only a node that nobody introduces it to needs this - a bootstrap node has no peer
     /// to learn its own address from. See [`dht_rpc::Rpc::set_address`].
-    pub fn set_address(&self, addr: std::net::SocketAddrV4) {
+    pub fn set_address(&self, addr: SocketAddrV4) {
         self.inner.read().unwrap().rpc.set_address(addr)
     }
     pub fn peer_handshake(
@@ -411,7 +411,7 @@ impl DhtInner {
         use crate::commands::values;
         match command {
             values::PEER_HANDSHAKE => self.on_peer_handshake(&request, &peer, socket)?,
-            values::PEER_HOLEPUNCH => todo!(),
+            values::PEER_HOLEPUNCH => self.on_peer_holepunch(&request, &peer, socket)?,
             values::FIND_PEER => self.on_find_peer(&request, &peer, socket)?,
             values::LOOKUP => self.on_lookup(&request, &peer, socket)?,
             values::ANNOUNCE => self.on_announce(*request, peer, socket)?,
@@ -712,6 +712,128 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             socket,
         )?;
 
+        Ok(())
+    }
+
+    /// Handle a PEER_HOLEPUNCH, one hop of a holepunch round between a client and a server
+    /// that cannot reach each other yet. Port of `onpeerholepunch`
+    /// (`js/hyperdht/lib/router.js:202`).
+    ///
+    /// Like JS, anything this node cannot act on is dropped without an answer: the sender's
+    /// request times out, and a peer cannot make this node fail by sending one.
+    fn on_peer_holepunch(
+        &self,
+        request: &RequestMsgData,
+        from_peer: &Peer,
+        socket: SocketId,
+    ) -> Result<()> {
+        let Some(value) = &request.value else {
+            debug!("dropped a PEER_HOLEPUNCH with no value");
+            return Ok(());
+        };
+        let holepunch = match Holepunch::decode(value) {
+            Ok((holepunch, _)) => holepunch,
+            Err(error) => {
+                debug!(%error, "dropped a PEER_HOLEPUNCH that does not decode");
+                return Ok(());
+            }
+        };
+        let SocketAddr::V4(sender_addr) = from_peer.addr else {
+            debug!("dropped a PEER_HOLEPUNCH from an IPv6 address");
+            return Ok(());
+        };
+        let target = request.target.map(IdBytes);
+        match holepunch.mode {
+            HandshakeSteps::FromClient => {
+                self.on_peer_holepunch_as_relay_from_client(request, holepunch, sender_addr, socket)
+            }
+            HandshakeSteps::FromRelay
+                if target.is_some_and(|target| self.listening_keypairs.contains_key(&target)) =>
+            {
+                // TODO slices D and E: decrypt the payload, consult the puncher for this
+                // connection, and answer FROM_SERVER back through the relay.
+                warn!(
+                    from = %sender_addr,
+                    "dropped a PEER_HOLEPUNCH for a key we listen on: punching is not implemented yet"
+                );
+                Ok(())
+            }
+            HandshakeSteps::FromServer => {
+                self.on_peer_holepunch_as_relay_from_server(request, holepunch, sender_addr, socket)
+            }
+            // FROM_RELAY for a key we do not listen on, a second relay (holepunch rounds never
+            // take one), or a reply sent to us as if it were a request.
+            mode => {
+                debug!(?mode, from = %sender_addr, "dropped a PEER_HOLEPUNCH we have no part in");
+                Ok(())
+            }
+        }
+    }
+
+    /// A client's holepunch round, which we pass on to the server as FROM_RELAY, telling it
+    /// where we saw the client.
+    fn on_peer_holepunch_as_relay_from_client(
+        &self,
+        request: &RequestMsgData,
+        holepunch: Holepunch,
+        client_addr: SocketAddrV4,
+        socket: SocketId,
+    ) -> Result<()> {
+        // The server's address if the client named one, otherwise the relay it announced
+        // through.
+        let forward_to = match (holepunch.peer_address, request.target) {
+            (Some(server_addr), _) => SocketAddr::V4(server_addr),
+            (None, Some(target)) => match self.peer_router.get(&IdBytes(target)) {
+                Some(entry) => entry.relay,
+                None => {
+                    debug!(from = %client_addr, "dropped a PEER_HOLEPUNCH for a key we know no route to");
+                    return Ok(());
+                }
+            },
+            (None, None) => {
+                debug!(from = %client_addr, "dropped a PEER_HOLEPUNCH with no target");
+                return Ok(());
+            }
+        };
+        let forwarded = Holepunch {
+            mode: HandshakeSteps::FromRelay,
+            peer_address: Some(client_addr),
+            ..holepunch
+        }
+        .to_encoded_bytes()?;
+        // Forwarded once and not tracked, as the handshake is: the server's answer comes back
+        // as a FROM_SERVER request carrying the client's tid.
+        self.rpc
+            .relay(request, forwarded.to_vec(), &Peer::from(forward_to), socket);
+        Ok(())
+    }
+
+    /// The server's answer to a holepunch round, which we hand to the client as the reply to
+    /// its original request, telling it where we saw the server.
+    fn on_peer_holepunch_as_relay_from_server(
+        &self,
+        request: &RequestMsgData,
+        holepunch: Holepunch,
+        server_addr: SocketAddrV4,
+        socket: SocketId,
+    ) -> Result<()> {
+        let Some(client_addr) = holepunch.peer_address else {
+            debug!(from = %server_addr, "dropped a FROM_SERVER PEER_HOLEPUNCH with no client address");
+            return Ok(());
+        };
+        let reply = Holepunch {
+            mode: HandshakeSteps::Reply,
+            peer_address: Some(server_addr),
+            ..holepunch
+        }
+        .to_encoded_bytes()?;
+        self.rpc.respond(
+            request,
+            Some(reply.to_vec()),
+            Some(vec![]), // not part of a query walk
+            &Peer::new(SocketAddr::V4(client_addr)),
+            socket,
+        )?;
         Ok(())
     }
 
@@ -1628,6 +1750,8 @@ impl Future for AnnounceClear {
 
 #[cfg(test)]
 mod test {
+    use dht_rpc::MsgData;
+
     use super::*;
 
     /// The pool's sockets come from the config's factory, which is how a test puts them on the
@@ -1790,6 +1914,230 @@ mod test {
         ));
         assert!(server.pending_connections.is_empty());
         assert!(server.answered_handshakes.is_empty());
+        Ok(())
+    }
+
+    /// A node that relays for others, listening on no key of its own.
+    async fn relay() -> Result<DhtInner> {
+        DhtInner::with_config(
+            DhtConfig::default()
+                .empty_bootstrap_nodes()
+                .set_address("127.0.0.1:0".parse().unwrap()),
+        )
+        .await
+    }
+
+    /// A socket standing in for a client or a server, to see what the relay sends it.
+    async fn stand_in() -> Result<(tokio::net::UdpSocket, SocketAddrV4)> {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let SocketAddr::V4(addr) = socket.local_addr()? else {
+            panic!("bound a v4 address")
+        };
+        Ok((socket, addr))
+    }
+
+    fn holepunch_request(
+        to: &DhtInner,
+        target: [u8; 32],
+        value: Option<Vec<u8>>,
+    ) -> Result<RequestMsgData> {
+        Ok(RequestMsgData {
+            tid: 77,
+            to: Peer::new(to.local_addr()?),
+            command: commands::PEER_HOLEPUNCH,
+            id: None,
+            token: None,
+            target: Some(target),
+            value,
+        })
+    }
+
+    fn encoded(holepunch: &Holepunch) -> Result<Option<Vec<u8>>> {
+        Ok(Some(holepunch.to_encoded_bytes()?.to_vec()))
+    }
+
+    /// Drive `node` until `socket` receives a message, or `None` if nothing arrives in time.
+    async fn next_message(node: &mut DhtInner, socket: &tokio::net::UdpSocket) -> Option<MsgData> {
+        use futures::StreamExt;
+        let mut buf = [0u8; 2048];
+        tokio::select! {
+            _ = async { while node.next().await.is_some() {} } => None,
+            received = socket.recv_from(&mut buf) => {
+                let (len, _) = received.expect("a stand-in socket should receive");
+                let (message, _) = MsgData::decode(&buf[..len]).expect("the relay sends valid messages");
+                Some(message)
+            }
+            _ = tokio::time::sleep(Duration::from_millis(300)) => None,
+        }
+    }
+
+    fn holepunch_in(value: &Option<Vec<u8>>) -> Holepunch {
+        let value = value.as_ref().expect("a holepunch message has a value");
+        Holepunch::decode(value)
+            .expect("a holepunch value decodes")
+            .0
+    }
+
+    #[tokio::test]
+    async fn a_client_holepunch_is_relayed_to_the_server_it_names() -> Result<()> {
+        let mut relay = relay().await?;
+        let (_client_socket, client_addr) = stand_in().await?;
+        let (server_socket, server_addr) = stand_in().await?;
+        let request = holepunch_request(
+            &relay,
+            [1; 32],
+            encoded(&Holepunch {
+                mode: HandshakeSteps::FromClient,
+                id: 7,
+                payload: vec![1, 2, 3],
+                peer_address: Some(server_addr),
+            })?,
+        )?;
+
+        relay.on_peer_holepunch(
+            &request,
+            &Peer::from(SocketAddr::V4(client_addr)),
+            SocketId::MAIN,
+        )?;
+
+        let Some(MsgData::Request(forwarded)) = next_message(&mut relay, &server_socket).await
+        else {
+            panic!("the server should receive the round as a request");
+        };
+        assert_eq!(forwarded.command, commands::PEER_HOLEPUNCH);
+        assert_eq!(
+            forwarded.tid, request.tid,
+            "the client's tid, so the answer finds it"
+        );
+        assert_eq!(forwarded.target, request.target);
+        assert_eq!(
+            holepunch_in(&forwarded.value),
+            Holepunch {
+                mode: HandshakeSteps::FromRelay,
+                id: 7,
+                payload: vec![1, 2, 3],
+                peer_address: Some(client_addr),
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_holepunch_is_answered_to_the_client_it_names() -> Result<()> {
+        let mut relay = relay().await?;
+        let (client_socket, client_addr) = stand_in().await?;
+        let (_server_socket, server_addr) = stand_in().await?;
+        let request = holepunch_request(
+            &relay,
+            [1; 32],
+            encoded(&Holepunch {
+                mode: HandshakeSteps::FromServer,
+                id: 0,
+                payload: vec![4, 5, 6],
+                peer_address: Some(client_addr),
+            })?,
+        )?;
+
+        relay.on_peer_holepunch(
+            &request,
+            &Peer::from(SocketAddr::V4(server_addr)),
+            SocketId::MAIN,
+        )?;
+
+        let Some(MsgData::Reply(reply)) = next_message(&mut relay, &client_socket).await else {
+            panic!("the client should receive the answer as a reply");
+        };
+        assert_eq!(reply.tid, request.tid);
+        assert!(reply.closer_nodes.is_empty());
+        assert_eq!(
+            holepunch_in(&reply.value),
+            Holepunch {
+                mode: HandshakeSteps::Reply,
+                id: 0,
+                payload: vec![4, 5, 6],
+                peer_address: Some(server_addr),
+            }
+        );
+        Ok(())
+    }
+
+    /// Each of these used to reach a `todo!()` and take the node down.
+    #[tokio::test]
+    async fn holepunches_a_relay_has_no_part_in_are_dropped() -> Result<()> {
+        let mut relay = relay().await?;
+        let (sender_socket, sender_addr) = stand_in().await?;
+        let holepunch = |mode, peer_address| Holepunch {
+            mode,
+            id: 1,
+            payload: vec![1],
+            peer_address,
+        };
+        for (name, value) in [
+            ("no value", None),
+            ("not a holepunch", Some(vec![255])),
+            ("an unknown mode", Some(vec![0, 9, 0, 0])),
+            (
+                "from a client, naming no server, for a key with no route",
+                encoded(&holepunch(HandshakeSteps::FromClient, None))?,
+            ),
+            (
+                "from a relay, for a key we do not listen on",
+                encoded(&holepunch(HandshakeSteps::FromRelay, Some(sender_addr)))?,
+            ),
+            (
+                "from a second relay",
+                encoded(&holepunch(
+                    HandshakeSteps::FromSecondRelay,
+                    Some(sender_addr),
+                ))?,
+            ),
+            (
+                "a reply",
+                encoded(&holepunch(HandshakeSteps::Reply, Some(sender_addr)))?,
+            ),
+            (
+                "from a server, naming no client",
+                encoded(&holepunch(HandshakeSteps::FromServer, None))?,
+            ),
+        ] {
+            let request = holepunch_request(&relay, [1; 32], value)?;
+            let outcome = relay.on_peer_holepunch(
+                &request,
+                &Peer::from(SocketAddr::V4(sender_addr)),
+                SocketId::MAIN,
+            );
+            assert!(outcome.is_ok(), "{name}: {outcome:?}");
+        }
+
+        assert!(
+            next_message(&mut relay, &sender_socket).await.is_none(),
+            "nothing should be sent for a dropped holepunch"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_drops_a_holepunch_it_cannot_answer_yet() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (relay_socket, relay_addr) = stand_in().await?;
+        let request = holepunch_request(
+            &server,
+            generic_hash(&*keypair.public),
+            encoded(&Holepunch {
+                mode: HandshakeSteps::FromRelay,
+                id: 1,
+                payload: vec![1],
+                peer_address: Some("127.0.0.1:1".parse().unwrap()),
+            })?,
+        )?;
+
+        server.on_peer_holepunch(
+            &request,
+            &Peer::from(SocketAddr::V4(relay_addr)),
+            SocketId::MAIN,
+        )?;
+
+        assert!(next_message(&mut server, &relay_socket).await.is_none());
         Ok(())
     }
 }

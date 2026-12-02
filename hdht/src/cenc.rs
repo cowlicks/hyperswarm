@@ -151,7 +151,7 @@ impl CompactEncoding for AnnounceRequestValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeSteps {
     FromClient = 0,
     FromServer = 1,
@@ -258,16 +258,25 @@ impl CompactEncoding for PeerHandshakePayload {
     }
 }
 
-#[derive(Debug)]
-// Nothing constructs one until the relay path lands. `allow` rather than `expect` for the
-// same reason as `HolepunchPayload` below: the round-trip test makes these live under
-// `--all-targets` but not under a plain lib build, so an expectation would be unfulfilled in
-// one of the two configurations.
+/// The value of a `PEER_HOLEPUNCH` request or reply: the envelope relays read to know where to
+/// forward a holepunch round. Its [`Self::payload`] is the encrypted [`HolepunchPayload`],
+/// which they pass along without reading.
+///
+/// Port of `holepunch` in `js/hyperdht/lib/messages.js`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holepunch {
-    mode: HandshakeSteps,
-    id: usize,
-    payload: Vec<u8>,
-    peer_address: Option<SocketAddrV4>,
+    /// Which hop this is. The same steps as a handshake, though a holepunch round never goes
+    /// through a second relay.
+    pub mode: HandshakeSteps,
+    /// Which of the server's pending connections the round belongs to, as the server handed
+    /// it out in its handshake's `holepunch` field.
+    pub id: usize,
+    /// The encrypted [`HolepunchPayload`].
+    pub payload: Vec<u8>,
+    /// Depends on the hop. From a client, the server's address if the client knows it; from a
+    /// relay, the client's address as the relay saw it; from the server, the client address it
+    /// was given; in a reply, the server's address as the relay saw it.
+    pub peer_address: Option<SocketAddrV4>,
 }
 
 impl CompactEncoding for Holepunch {
@@ -952,9 +961,13 @@ mod test {
     /// in the envelope. It did not, so `encode` ran off the end of the buffer it was handed.
     /// The empty-payload case still passes without the fix, because the one byte JS reserves
     /// for the flags happens to cover the payload's length varint, so both are exercised here.
+    ///
+    /// Expected bytes from `c.encode(messages.holepunch, ..)` in `test_utils/js/hyperdht`.
     #[test]
-    fn holepunch_envelope_round_trip() -> Result<(), EncodingError> {
-        for (name, value) in [
+    fn holepunch_envelope_matches_js() -> Result<(), EncodingError> {
+        let mut long_payload_bytes = vec![0, 4, 253, 44, 1, 200];
+        long_payload_bytes.extend([9; 200]);
+        for (name, value, expected) in [
             (
                 "every field set",
                 Holepunch {
@@ -963,15 +976,17 @@ mod test {
                     payload: vec![1, 2, 3],
                     peer_address: Some(v4("192.168.1.2:1234")),
                 },
+                vec![1, 2, 42, 3, 1, 2, 3, 192, 168, 1, 2, 210, 4],
             ),
             (
-                "no peer address",
+                "no peer address, long payload",
                 Holepunch {
                     mode: HandshakeSteps::Reply,
                     id: 300,
                     payload: vec![9; 200],
                     peer_address: None,
                 },
+                long_payload_bytes,
             ),
             (
                 "nothing set",
@@ -981,6 +996,7 @@ mod test {
                     payload: vec![],
                     peer_address: None,
                 },
+                vec![0, 0, 0, 0],
             ),
         ] {
             let mut buf = vec![0u8; value.encoded_size()?];
@@ -990,16 +1006,14 @@ mod test {
                 "{name}: encoded_size over-reserved by {} bytes",
                 rest.len()
             );
+            assert_eq!(
+                buf, expected,
+                "{name}: encoded bytes differ from the JS encoder"
+            );
 
             let (decoded, rest) = Holepunch::decode(&buf)?;
             assert!(rest.is_empty(), "{name}: decode left {} bytes", rest.len());
-            assert_eq!(decoded.mode, value.mode, "{name}: mode");
-            assert_eq!(decoded.id, value.id, "{name}: id");
-            assert_eq!(decoded.payload, value.payload, "{name}: payload");
-            assert_eq!(
-                decoded.peer_address, value.peer_address,
-                "{name}: peer_address"
-            );
+            assert_eq!(decoded, value, "{name}: did not survive a round trip");
         }
         Ok(())
     }

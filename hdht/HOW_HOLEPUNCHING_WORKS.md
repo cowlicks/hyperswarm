@@ -273,8 +273,9 @@ holepunch datagrams to their socket, and the `HolepunchPayload` wire format.
   public one. Nothing measures whether it is firewalled: Rust answers `PING_NAT` but never
   sends one. A Rust node behind a NAT therefore tells peers to connect straight to an address
   they cannot reach.
-- A Rust server never sends `holepunch` info, so a JS client never tries to punch to it. If it
-  did, `PEER_HOLEPUNCH` would reach a `todo!()` in `src/adht.rs` and panic the node.
+- A Rust server never sends `holepunch` info, so a JS client never tries to punch to it. A
+  Rust node relays holepunch rounds between other peers, but as the server it drops them,
+  since it has no puncher yet.
 - A Rust node behind a NAT takes up a node id as soon as other nodes agree on where they see
   it, so it enters routing tables. A JS node stays ephemeral until it passes the firewall
   test.
