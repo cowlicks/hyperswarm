@@ -149,7 +149,7 @@ socket through a reference cycle; fixed in async-udx `3505b08`, which slice E de
 
 ### Slice C: the relay path
 
-Replace the `todo!()` at `src/adht.rs:407`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
+Replace the `todo!()` at `src/adht.rs:414`. `onpeerholepunch` (`js/hyperdht/lib/router.js:202`)
 has three cases and a node plays a different role in each:
 
 - `FromClient`, as **relay**: forward to `peerAddress` or the routed relay, as `FromRelay`.
@@ -158,7 +158,7 @@ has three cases and a node plays a different role in each:
 - `FromServer`, as **relay**: reply to `peerAddress` as `Reply`.
 
 The two relay-role cases are pure routing with no decryption and no per-connection state, and
-they are near-clones of the existing `on_peer_handshake_as_relay` (`src/adht.rs:574`).
+they are near-clones of the existing `on_peer_handshake_as_relay` (`src/adht.rs:603`).
 
 Needs: `Holepunch`'s fields opened up, since they are private with no builder, the way
 `PeerHandshakePayload` already is.
