@@ -211,24 +211,30 @@ tests. Payload tests for firewalled, open, and open but port-remapped. On loopba
 stops being firewalled after bootstrapping. In rpc, a `PING_NAT` reply goes to the port asked
 for, and one landing on the main socket no longer crashes the node.
 
-### Slice D: the secure payload
+### Slice D: the secure payload (done)
 
-`SecurePayload` (`js/hyperdht/lib/secure-payload.js`), which is what makes the negotiation
-readable by the two peers and not by the relays carrying it.
+`SecurePayload` (`src/secure_payload.rs`, port of `js/hyperdht/lib/secure-payload.js`), which
+is what makes the negotiation readable by the two peers and not by the relays carrying it.
 
 - `crypto_secretbox_easy` over the encoded `HolepunchPayload`, laid out as
-  `[nonce:24][ciphertext][mac:16]`.
-- Keyed by `holepunchSecret = generichash(input: NS.PEER_HOLEPUNCH, key: handshake.hash)`
-  (`lib/noise-wrap.js`'s `final()`).
-- `token(addr) = generichash(input: addr.host, key: localSecret)`, a per-peer per-host token.
-  This is `HolepunchPayload::token` / `remote_token`, and it is how a peer proves it really
-  saw traffic from a given host rather than being told about it.
+  `[nonce:24][mac:16][ciphertext]`: libsodium's `_easy` form puts the MAC first. (This plan
+  used to say the MAC came last.) A fresh random nonce per seal. Anything too short, altered,
+  sealed under another secret, or not decoding opens to `None`, as JS's `null`.
+- Keyed by `holepunch_secret(handshake_hash)` = `generichash(input: NS.PEER_HOLEPUNCH, key:
+  handshake hash)` (`lib/noise-wrap.js`'s `final()`). `crypto::generic_hash_keyed` is the
+  keyed BLAKE2b both derivations needed.
+- `token(host)` = `generichash(input: host, key: local secret)`, with the host hashed as
+  dotted-decimal text, since JS passes `b4a.from(addr.host)`. This is `HolepunchPayload::token`
+  / `remote_token`: how a peer proves it really saw traffic from a host rather than being told
+  about it.
 
-De-risked: `Connection::handshake_hash()` already exists
-(`src/next_router/connection.rs:233`) and `namespace::PEER_HOLEPUNCH` is already defined
-(`src/crypto.rs:148`), so the secret is derivable today. The one gap is that `crypto.rs` has
-only `generic_hash_batch` (`src/crypto.rs:152`), which passes a null key to
-`crypto_generichash_init`, and no *keyed* variant, which both derivations need.
+Tests: the secret, a token and a seal under a fixed nonce each match bytes from JS's
+`sodium-universal`; a JS-sealed payload opens; the failure cases open to `None`. Hashing the
+token's host as raw octets, or keying the secret with the wrong namespace, fails them. An
+interop test (`rs_and_js_agree_on_the_handshake_hash`, `tests/adht.rs`) checks that both ends
+of a real Rust-to-JS connection finish the handshake with the same 64-byte hash, so both
+derive the same secret. Nothing uses `SecurePayload` until slice E, so the module keeps
+`#![allow(dead_code)]` until then.
 
 ### Slice E: the puncher, case Consistent + Consistent
 

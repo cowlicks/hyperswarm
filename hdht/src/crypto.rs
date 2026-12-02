@@ -149,6 +149,30 @@ pub mod namespace {
         const_hex_decode!(b"f1191cd5e67b10b54a507033280ed1ff0e12278268d5679c8f93d417210d168b");
 }
 
+/// BLAKE2b of `input` keyed with `key`, 32 bytes out: sodium's `crypto_generichash(out, input,
+/// key)`. JS keys it to derive the holepunch secret and holepunch tokens.
+///
+/// # Panics
+///
+/// If `key` is outside the 16 to 64 bytes libsodium accepts. Every caller passes a fixed-size
+/// key in range.
+pub fn generic_hash_keyed(input: &[u8], key: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; libsodium_sys::crypto_generichash_BYTES as usize];
+    #[expect(unsafe_code, reason = "needed to use libsodium bindings")]
+    let failed = unsafe {
+        libsodium_sys::crypto_generichash(
+            out.as_mut_ptr(),
+            out.len(),
+            input.as_ptr(),
+            input.len() as u64,
+            key.as_ptr(),
+            key.len(),
+        )
+    };
+    assert_eq!(failed, 0, "a {}-byte key is out of range", key.len());
+    out
+}
+
 pub fn generic_hash_batch(inputs: &[&[u8]]) -> [u8; 32] {
     let mut out = [0u8; libsodium_sys::crypto_generichash_BYTES as usize];
     #[expect(unsafe_code, reason = "needed to use libsodium bindings")]

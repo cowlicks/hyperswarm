@@ -132,7 +132,7 @@ mapping of the socket the connection will use. It analyses that socket's NAT as 
 `PEER_HOLEPUNCH` requests. The outer `Holepunch` is the envelope the relays read to route it:
 the step, the server's holepunch id, the peer address. Its payload is a `HolepunchPayload`,
 encrypted so only the two peers can read it (`lib/secure-payload.js`, keyed by a secret both
-derive from the handshake). It carries:
+derive from the handshake hash; laid out as nonce, MAC, ciphertext). It carries:
 
 - `firewall` and `addresses`: the sender's socket analysis. For a `CONSISTENT` socket the
   addresses are full host and port; for a `RANDOM` one they are the host with port 0, since no
@@ -266,8 +266,8 @@ As of 2026-12-01 (see [`HOLEPUNCHING.md`](HOLEPUNCHING.md) for the plan):
 **Done.** The socket analysis (`src/nat.rs`) and its sampler (`src/nat_sampler.rs`), the socket
 pool (`src/socket_pool.rs`), sending and receiving rpc traffic on pooled sockets, routing
 holepunch datagrams to their socket, the `HolepunchPayload` wire format, relaying holepunch
-rounds, and the firewall check (`src/firewall_check.rs`), whose verdict a server's handshake
-now reports as `OPEN` or `UNKNOWN`.
+rounds, the firewall check (`src/firewall_check.rs`), whose verdict a server's handshake
+now reports as `OPEN` or `UNKNOWN`, and sealing the `HolepunchPayload` (`src/secure_payload.rs`).
 
 **Different from JS, and why it matters:**
 

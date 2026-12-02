@@ -367,6 +367,43 @@ outputJson([...pub_key]);
     Ok(())
 }
 
+/// Both ends of a Rust-to-JS connection come out of the handshake with the same hash. Each
+/// keys its holepunch secret with that hash, which is the key for the holepunch rounds, so
+/// they will be able to read each other's.
+#[tokio::test]
+async fn rs_and_js_agree_on_the_handshake_hash() -> Result<()> {
+    let (mut tn, dht) = adht_setup!();
+    let pub_key: [u8; 32] = tn
+        .repl
+        .json_run(
+            "
+server_socket = deferred();
+server_node = testnet.nodes[testnet.nodes.length - 1];
+server = server_node.createServer();
+server.on('connection', socket => server_socket.resolve(socket));
+await server.listen(server_node.defaultKeyPair);
+outputJson([...server_node.defaultKeyPair.publicKey]);
+",
+        )
+        .await?;
+
+    dht.bootstrap().await?;
+    let mut conn = dht.connect(pub_key.into(), None).await?;
+    // The server only has a socket to show once it has heard from us.
+    conn.send(b"hello".into()).await?;
+    let js_hash: Vec<u8> = tn
+        .repl
+        .json_run("outputJson([...(await server_socket).handshakeHash])")
+        .await?;
+
+    let rs_hash = conn
+        .handshake_hash()
+        .expect("a connected connection's handshake is complete");
+    assert_eq!(rs_hash.len(), 64);
+    assert_eq!(rs_hash, js_hash);
+    Ok(())
+}
+
 /// Rust listens on a key and JS connects.
 /// send data both ways and check
 #[tokio::test]
