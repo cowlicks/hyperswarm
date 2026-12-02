@@ -476,6 +476,168 @@ await socket.write(Buffer.from('from js'));
     Ok(())
 }
 
+/// A JS node that stays firewalled, even on loopback where its firewall check would pass, so
+/// its connections take the holepunching path: `ephemeral: true` turns off adaptive network
+/// checks and `quickFirewall: false` skips the one during bootstrap.
+const JS_FIREWALLED_NODE: &str = "
+DHT = require('hyperdht');
+js_node = new DHT({ bootstrap: testnet.bootstrap, ephemeral: true, quickFirewall: false });
+await js_node.ready();
+";
+
+/// Whether the JS server punched: its puncher counts a consistent punch, and a JS server only
+/// punches once the client's round says the client is punching.
+///
+/// Which socket the connection rides on would prove nothing here: a firewalled JS server
+/// answers the handshake from its puncher's socket, so even a client that just dials the
+/// address the relay reports lands on a pooled socket.
+async fn js_server_punched(tn: &mut Testnet) -> Result<()> {
+    let (firewalled, consistent): (bool, usize) = tn
+        .repl
+        .json_run("outputJson([js_node.firewalled, js_node.stats.punches.consistent])")
+        .await?;
+    assert!(firewalled, "precondition: the JS node stayed firewalled");
+    assert!(consistent > 0, "the JS server never punched");
+    Ok(())
+}
+
+/// Whether the JS client came through a punch: its end rides one of the puncher's pooled
+/// sockets rather than one of the node's own two, and it never dialled directly
+/// (`stats.punches.open`).
+///
+/// JS's consistent-punch count would prove nothing here: it counts only `punch()`, and a
+/// client reached by the server's fast-mode punch during the probe round connects without
+/// ever calling it, which is what happens on loopback.
+async fn js_client_came_through_a_punch(tn: &mut Testnet) -> Result<()> {
+    let (firewalled, on_a_pooled_socket, open): (bool, bool, usize) = tn
+        .repl
+        .json_run(
+            "
+const s = socket.rawStream.socket;
+outputJson([
+    js_node.firewalled,
+    s !== js_node.io.serverSocket && s !== js_node.io.clientSocket,
+    js_node.stats.punches.open,
+]);
+",
+        )
+        .await?;
+    assert!(firewalled, "precondition: the JS node stayed firewalled");
+    assert!(
+        on_a_pooled_socket,
+        "the JS client is on one of its node's own sockets"
+    );
+    assert_eq!(
+        open, 0,
+        "the JS client dialled directly instead of punching"
+    );
+    Ok(())
+}
+
+/// A Rust client punches through to a JS server, both firewalled: Rust's probe and punch
+/// rounds against JS's `_onpeerholepunch`, sealed with a secret both derive. On loopback
+/// nothing filters packets, so what this checks is that the two agree on every round.
+#[tokio::test]
+async fn rs_client_punches_through_to_js_server() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.get_node_i_address(1).await?;
+    tn.repl.run(JS_FIREWALLED_NODE).await?;
+    let pub_key: [u8; 32] = tn
+        .repl
+        .json_run(
+            "
+server_rx_data = deferred();
+server = js_node.createServer();
+server.on('connection', socket => {
+    socket.on('data', data => server_rx_data.resolve(data.toString()));
+});
+await server.listen();
+outputJson([...server.publicKey]);
+",
+        )
+        .await?;
+
+    let dht = Dht::with_config(
+        DhtConfig::default()
+            .add_bootstrap_node(bs_addr)
+            .assume_firewalled(),
+    )
+    .await?;
+    dht.bootstrap().await?;
+    assert!(
+        dht.firewalled(),
+        "precondition: the Rust node stays firewalled"
+    );
+
+    let mut conn = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        dht.connect(pub_key.into(), None),
+    )
+    .await??;
+    conn.send(b"from rust".into()).await?;
+    let msg: String = tn.repl.get_name("server_rx_data").await?;
+    assert_eq!(msg, "from rust");
+    js_server_punched(&mut tn).await
+}
+
+/// A JS client punches through to a Rust server, both firewalled: JS's rounds against
+/// Rust's `on_peer_holepunch_as_server`.
+#[tokio::test]
+async fn js_client_punches_through_to_rs_server() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.get_node_i_address(1).await?;
+    tn.repl.run(JS_FIREWALLED_NODE).await?;
+
+    let dht = Dht::with_config(
+        DhtConfig::default()
+            .add_bootstrap_node(bs_addr)
+            .assume_firewalled(),
+    )
+    .await?;
+    dht.bootstrap().await?;
+    let keypair = Keypair::default();
+    let mut server = dht.listen(keypair.clone());
+    // Its handshakes offer a holepunch with the relays it announced through.
+    let announced = async {
+        while server.relay_addresses().is_empty() {
+            select! {
+                _ = server.next() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), announced).await?;
+
+    // `localConnection: false`: on loopback client and server share a host, and JS's LAN
+    // shortcut would ping the server's private address and connect without punching.
+    tn.repl
+        .run(format!(
+            "
+socket = js_node.connect(Buffer.from({:?}), {{ localConnection: false }});
+socket.on('error', e => console.error('client error', e));
+opened = new Promise(resolve => socket.on('open', resolve));
+",
+            keypair.public.to_vec()
+        ))
+        .await?;
+    let accepted = async {
+        loop {
+            if let Some(conn) = server.next().await {
+                return conn;
+            }
+        }
+    };
+    let mut conn = tokio::time::timeout(std::time::Duration::from_secs(30), accepted).await??;
+    tn.repl
+        .run("await opened; await socket.write(Buffer.from('from js'));")
+        .await?;
+    let Some(CipherEvent::Message(msg)) = conn.next().await else {
+        panic!("the Rust server should hear the JS client");
+    };
+    assert_eq!(msg, b"from js");
+    js_client_came_through_a_punch(&mut tn).await
+}
+
 /// Test Rust's unannounce. The steps:
 /// rs does announce
 /// js does lookup, check topic is found with correct pk

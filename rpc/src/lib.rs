@@ -856,6 +856,11 @@ pub struct DhtConfig {
     /// it: it is here so that one config describes the whole node, and so a test can put
     /// those sockets on the same simulated network as [`DhtConfig::socket`].
     pub socket_factory: SocketFactory,
+    /// Whether hyperdht checks, once bootstrapped, if strangers can reach this node, and so
+    /// whether it may stop considering itself firewalled. `false` keeps it firewalled as
+    /// assumed: a test can then take the holepunching path on loopback, where the check
+    /// would pass. See [`DhtConfig::assume_firewalled`]. `rpc` never reads it.
+    pub check_firewall: bool,
 }
 
 /// Makes a fresh socket each time it is asked. See [`DhtConfig::socket_factory`].
@@ -904,6 +909,7 @@ impl Default for DhtConfig {
             allow_default_bootstrap: true,
             io_config: Default::default(),
             socket_factory: Default::default(),
+            check_firewall: true,
         }
     }
 }
@@ -959,6 +965,13 @@ impl DhtConfig {
     /// Set `ephemeral` value. When `true` this node won't expose its `id` to remote peer, so other peers do not add us to the peer list.
     pub fn set_ephemeral(mut self, ephemeral: bool) -> Self {
         self.io_config.ephemeral = ephemeral;
+        self
+    }
+    /// Never check whether this node is reachable, so it stays firewalled and its connections
+    /// holepunch whatever the network. JS gets the same from a node with `ephemeral: true`
+    /// (no adaptive checks) and `quickFirewall: false` (none during bootstrap).
+    pub fn assume_firewalled(mut self) -> Self {
+        self.check_firewall = false;
         self
     }
 }

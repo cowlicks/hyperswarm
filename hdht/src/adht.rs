@@ -374,6 +374,8 @@ pub struct DhtInner {
     /// Whether strangers may be unable to reach us unsolicited. Assumed until a
     /// [`FirewallCheck`] says otherwise, as JS assumes.
     firewalled: bool,
+    /// Whether to check at all. See [`DhtConfig::check_firewall`].
+    check_firewall: bool,
     /// Started once the node has bootstrapped and has nodes to ask.
     firewall_check: Option<FirewallCheck>,
     /// Connections we are punching through to, as a firewalled server, by holepunch id.
@@ -406,6 +408,7 @@ impl DhtInner {
         }
 
         let socket_factory = config.socket_factory.clone();
+        let check_firewall = config.check_firewall;
         let rpc = Rpc::with_config(config).await?;
         Ok(Self {
             socket_pool: SocketPool::new(rpc.clone(), socket_factory),
@@ -418,6 +421,7 @@ impl DhtInner {
             peer_router: PeerRouter::new(),
             answered_handshakes: Default::default(),
             firewalled: true,
+            check_firewall,
             firewall_check: None,
             pending_holepunches: Default::default(),
             next_holepunch_id: 0,
@@ -1451,7 +1455,7 @@ impl Stream for DhtInner {
                 dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
                 // JS checks as part of bootstrapping, once it has nodes to ask.
                 dht_rpc::RpcEvent::Bootstrapped(_) => {
-                    if self.firewall_check.is_none() {
+                    if self.check_firewall && self.firewall_check.is_none() {
                         self.firewall_check =
                             Some(FirewallCheck::new(&self.rpc, &self.socket_pool));
                     }

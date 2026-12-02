@@ -356,6 +356,29 @@ puncher's. Making the client skip its probe does not: its low-TTL session toward
 server's puncher already opens its NAT for the server's probe, so the two probes are
 redundant in this case, as in JS.
 
+**E4, part 1: holepunching against JS** (`tests/adht.rs`). `DhtConfig::assume_firewalled()`
+keeps a Rust node firewalled by skipping its firewall check; a JS node gets the same from
+`ephemeral: true, quickFirewall: false`. With both sides firewalled on loopback, connections
+go through every holepunch round even though nothing filters packets:
+
+- `rs_client_punches_through_to_js_server`: Rust's rounds against JS's `_onpeerholepunch`.
+  Evidence: the JS server's `stats.punches.consistent`, which only goes up once the client's
+  round says it is punching.
+- `js_client_punches_through_to_rs_server`: JS's rounds against Rust's server side, with JS's
+  LAN shortcut off (`localConnection: false`), since on loopback it would otherwise connect
+  directly. Evidence: the JS client's stream rides a pooled puncher socket and it never
+  dialled directly. JS's punch counter is no evidence for a client: on loopback the Rust
+  server's fast-mode punch reaches the client during the probe round, and JS connects
+  without ever calling `punch()`.
+
+Each check fails when the Rust side does not punch (server offers no holepunch; client never
+punches). Both connect in about half a second.
+
+Found along the way: a firewalled JS server answers the handshake from its puncher's socket
+(`server.js`, `{ socket: h.puncher && h.puncher.socket, noise }`), so the relay reports, and a
+dialling client reaches, the puncher's address. A Rust server answers from the socket the
+handshake arrived on. With the shared stream table both work; it is a difference, not a bug.
+
 The async-udx change is async-udx `901b74d`, on its `main`, which swarm builds against through
 `[patch.crates-io]`. (While it was on a branch, a local, uncommitted `.cargo/config.toml` with
 `paths = [..]` pointed both this workspace's `udx` and `tapnat`'s at that worktree, since
