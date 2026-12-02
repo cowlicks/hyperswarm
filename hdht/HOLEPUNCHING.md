@@ -1,10 +1,12 @@
 # Holepunching: plan and progress
 
-Living record. Update it as slices land.
+Living record. Update it as slices land. For how holepunching behaves, and what `Open`,
+`Firewalled`, `Unknown`, `Consistent` and the rest mean, see
+[`HOW_HOLEPUNCHING_WORKS.md`](HOW_HOLEPUNCHING_WORKS.md).
 
 ## Goal
 
-Replace `values::PEER_HOLEPUNCH => todo!()` (`src/adht.rs:407`) with a working UDP
+Replace `values::PEER_HOLEPUNCH => todo!()` (`src/adht.rs:414`) with a working UDP
 holepuncher, so two peers that are both behind NATs can reach each other directly instead of
 failing or relaying forever.
 
@@ -26,7 +28,7 @@ If it is a fresh port per destination, the port a third party saw is the one all
 that third party*, and nobody else will ever see it.
 
 Each peer classifies itself, tells the other, and the pair looks up a strategy. From
-`holepuncher.js:188`, with `Open` coerced to `Consistent` (`:333`):
+`holepuncher.js:188`, with `Open` coerced to `Consistent` (`:329`):
 
 | local | remote | strategy | needs |
 |---|---|---|---|

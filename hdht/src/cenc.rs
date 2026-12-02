@@ -664,7 +664,7 @@ impl Firewall {
     ///
     /// The strategy table never distinguishes `Open` from `Consistent`: an unfirewalled peer
     /// is just the easiest kind of predictable one. `coerceFirewall`
-    /// (`js/hyperdht/lib/holepuncher.js:333`) collapses the two the same way.
+    /// (`js/hyperdht/lib/holepuncher.js:329`) collapses the two the same way.
     pub fn is_predictable(self) -> bool {
         matches!(self, Firewall::Open | Firewall::Consistent)
     }
