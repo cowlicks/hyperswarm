@@ -38,6 +38,7 @@ mod persistent;
 mod puncher;
 mod secure_payload;
 mod server;
+mod server_holepunch;
 mod socket_pool;
 
 pub mod adht;

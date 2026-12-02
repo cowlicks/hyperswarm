@@ -283,6 +283,28 @@ Progress: **E1 done.** Negative controls: a server that never probes leaves the 
 unreached, never sending to unverified addresses fails the unverified test, and in
 async-udx, not waking the waiter fails the first-sender test.
 
+**E2 done** (`src/server_holepunch.rs`). A firewalled server's handshake now carries
+`holepunch: { id, relays }`, with the relays its announcer used and where each saw it (the
+announcer now records that). When a relayed client is not `Open`, the server keeps a pending
+holepunch instead of dialling: a half-open connection on a pooled socket, a responder puncher,
+a NAT analysis of that socket, and the sealed payload keyed from the handshake hash. It
+answers the client's `FROM_RELAY` rounds once the analysis is in, from the puncher's socket:
+its firewall and addresses, a token when the round came through one of its own relays, an
+echoed token marking the client's address verified, fast mode's punch, and the consistent
+probe once the client is punching. A client error, an unstable socket, or a pair of NATs with
+no ported strategy gets an `ABORTED` answer from the main socket. The client's first UDX packet
+connects the stream and hands it to the listener.
+
+Tests (loopback, stand-in sockets): a round is answered from the puncher's socket with the
+right sealed fields and fast mode's punch; an echoed token verifies the client and punching
+starts; a giving-up client gets an abort; the first UDX packet connects; only a client that
+is not open is punched to. Five negative controls, one per rule, each fail their test.
+
+Simplified from JS, for now: the 10 s `HANDSHAKE_INITIAL_TIMEOUT` ends the whole pending
+holepunch rather than only its puncher; `_reopen` is not ported (an unstable socket aborts);
+the random strategies abort until slices F and G; the user `holepunch` policy hook is absent.
+Not yet tested end to end: that needs the client side (E3).
+
 The async-udx change is async-udx `901b74d`, on its `main`, which swarm builds against through
 `[patch.crates-io]`. (While it was on a branch, a local, uncommitted `.cargo/config.toml` with
 `paths = [..]` pointed both this workspace's `udx` and `tapnat`'s at that worktree, since

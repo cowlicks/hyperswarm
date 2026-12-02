@@ -326,6 +326,13 @@ impl CompactEncoding for Holepunch {
     }
 }
 
+/// [`HolepunchPayload::error`] values. JS's `ERROR` in `lib/constants.js`.
+pub mod holepunch_error {
+    pub const NONE: usize = 0;
+    /// The sender is giving up on this connection.
+    pub const ABORTED: usize = 1;
+}
+
 /// The negotiation that rides inside [`Holepunch::payload`], encrypted end to end.
 ///
 /// [`Holepunch`] itself is the envelope, and relays read it to know where to forward. This is
@@ -459,10 +466,15 @@ impl CompactEncoding for HolepunchPayload {
     }
 }
 
-#[derive(Debug)]
+/// A server's handshake `holepunch` field: what a client needs to start punching to it.
+/// Sent only by a server that is firewalled.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HolepunchInfo {
-    id: usize,
-    relays: Vec<RelayInfo>,
+    /// Which of the server's pending holepunches is this connection's: goes back in every
+    /// [`Holepunch::id`].
+    pub id: usize,
+    /// The relays the server announced through, any of which can carry a holepunch round.
+    pub relays: Vec<RelayInfo>,
 }
 impl CompactEncoding for HolepunchInfo {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
@@ -554,10 +566,13 @@ impl CompactEncoding for SecretStreamInfo {
     }
 }
 
-#[derive(Debug)]
+/// A relay a server announced through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayInfo {
-    relay_address: SocketAddrV4,
-    peer_address: SocketAddrV4,
+    /// The relay.
+    pub relay_address: SocketAddrV4,
+    /// Where the relay saw the server.
+    pub peer_address: SocketAddrV4,
 }
 impl RelayInfo {
     const ENCODED_SIZE: usize = SOCKET_ADDR_V4_ENCODED_SIZE * 2;

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -14,7 +14,9 @@ use futures::stream::FuturesUnordered;
 use tokio::time::{Duration, Sleep};
 use tracing::{debug, trace, warn};
 
-use crate::{Keypair, commands, crypto::namespace, request_announce_or_unannounce_value};
+use crate::{
+    Keypair, cenc::RelayInfo, commands, crypto::namespace, request_announce_or_unannounce_value,
+};
 
 const SLEEP_INTERVAL: Duration = Duration::from_secs(3);
 const SLEEPS_PER_CYCLE: usize = 100; // 100 * 3s = ~5 min
@@ -153,13 +155,21 @@ enum AnnouncerState {
 /// Relays in the oldest generation that aren't in the newest get unannounced.
 ///
 /// To suspend, stop polling. To stop, drop.
+/// A relay that took our announcement.
+#[derive(Debug, Clone)]
+struct ServerRelay {
+    peer: Peer,
+    /// Where the relay saw us: the `to` of its reply. A holepunching client is told this.
+    saw_us_at: SocketAddr,
+}
+
 pub struct Announcer {
     rpc: Rpc,
     keypair: Keypair,
     target: IdBytes,
 
     /// Three-generation relay tracking: [oldest, previous, current].
-    server_relays: [HashMap<SocketAddr, Peer>; 3],
+    server_relays: [HashMap<SocketAddr, ServerRelay>; 3],
 
     state: AnnouncerState,
 
@@ -204,6 +214,34 @@ impl Announcer {
         self.server_relays[2].keys().copied().collect()
     }
 
+    /// The current relays (newest generation), each with where it saw us, as a firewalled
+    /// server's handshake gives them to a client to punch through. JS's `announcer.relays`.
+    pub fn relays(&self) -> Vec<RelayInfo> {
+        self.server_relays[2]
+            .iter()
+            .filter_map(
+                |(relay, server_relay)| match (relay, server_relay.saw_us_at) {
+                    (SocketAddr::V4(relay_address), SocketAddr::V4(peer_address)) => {
+                        Some(RelayInfo {
+                            relay_address: *relay_address,
+                            peer_address,
+                        })
+                    }
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
+    /// Every relay in any generation: a holepunch round through one of them came by a path
+    /// this server chose, which is what makes its token worth echoing.
+    pub fn all_relay_addresses(&self) -> HashSet<SocketAddr> {
+        self.server_relays
+            .iter()
+            .flat_map(|generation| generation.keys().copied())
+            .collect()
+    }
+
     /// Rotate relay generations: [0] ← [1] ← [2] ← empty.
     fn rotate_relays(&mut self) {
         self.server_relays[0] = std::mem::take(&mut self.server_relays[1]);
@@ -226,7 +264,7 @@ impl Announcer {
         let retired: Vec<Peer> = self.server_relays[1]
             .iter()
             .filter(|(addr, _)| !self.server_relays[2].contains_key(addr))
-            .map(|(_, peer)| peer.clone())
+            .map(|(_, relay)| relay.peer.clone())
             .collect();
 
         if retired.is_empty() {
@@ -257,8 +295,11 @@ impl Announcer {
     /// Start pinging all current relays.
     fn start_pinging(&mut self) {
         let pings = FuturesUnordered::new();
-        for peer in self.server_relays[2].values() {
-            let o = OutRequestBuilder::new(peer.clone(), Command::Internal(InternalCommand::Ping));
+        for relay in self.server_relays[2].values() {
+            let o = OutRequestBuilder::new(
+                relay.peer.clone(),
+                Command::Internal(InternalCommand::Ping),
+            );
             pings.push(self.rpc.request_from_builder(o));
         }
         if pings.is_empty() {
@@ -352,7 +393,13 @@ impl Announcer {
                             "Announce commit succeeded"
                         );
                         // Store this relay in the current generation.
-                        self.server_relays[2].insert(resp.peer.addr, resp.peer.clone());
+                        self.server_relays[2].insert(
+                            resp.peer.addr,
+                            ServerRelay {
+                                peer: resp.peer.clone(),
+                                saw_us_at: resp.response.to.addr,
+                            },
+                        );
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }

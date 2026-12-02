@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::{SocketAddr, SocketAddrV4, ToSocketAddrs},
     pin::Pin,
@@ -29,17 +29,22 @@ use tracing::{debug, error, info, instrument, trace, warn};
 use crate::{
     DEFAULT_BOOTSTRAP, Error, Keypair, Result, Server,
     cenc::{
-        AnnounceRequestValue, Firewall, HandshakeSteps, Holepunch, NoisePayload,
-        NoisePayloadBuilder, PeerHandshakePayload, PeerHandshakePayloadBuilder, UdxInfoBuilder,
+        AnnounceRequestValue, Firewall, HandshakeSteps, Holepunch, HolepunchInfo, NoisePayload,
+        NoisePayloadBuilder, PeerHandshakePayload, PeerHandshakePayloadBuilder, RelayInfo,
+        UdxInfoBuilder,
     },
     commands,
     crypto::PublicKey,
     decode_peer_handshake_response,
     firewall_check::{FirewallCheck, reachable_address},
     namespace,
+    nat_sampler::NatSampler,
     next_router::{StreamIdMaker, connection::Connection},
     persistent::{MAX_RECORDS_PER_TOPIC, PeerRecordCache, PeerRouter, RouterEntry},
+    puncher::{PunchTiming, Puncher, Role},
     request_announce_or_unannounce_value,
+    secure_payload::{SecurePayload, holepunch_secret},
+    server_holepunch::{HolepunchRound, PendingHolepunch},
     socket_pool::SocketPool,
 };
 
@@ -352,7 +357,7 @@ pub struct DhtInner {
     id_maker: StreamIdMaker,
     #[expect(unused)]
     default_keypair: Keypair,
-    listening_keypairs: HashMap<IdBytes, (Keypair, mpsc::Sender<Result<Connection>>)>,
+    listening_keypairs: HashMap<IdBytes, Listener>,
     /// Connections waiting for their response to be flushed
     pending_connections: Vec<PendingConnection>,
     /// Peer record cache for LOOKUP queries (stores peers by topic)
@@ -370,6 +375,23 @@ pub struct DhtInner {
     firewalled: bool,
     /// Started once the node has bootstrapped and has nodes to ask.
     firewall_check: Option<FirewallCheck>,
+    /// Connections we are punching through to, as a firewalled server, by holepunch id.
+    pending_holepunches: HashMap<usize, PendingHolepunch>,
+    /// The id the next handshake that offers a holepunch gets.
+    next_holepunch_id: usize,
+    punch_timing: PunchTiming,
+}
+
+/// A key we accept connections on.
+struct Listener {
+    keypair: Keypair,
+    connections: mpsc::Sender<Result<Connection>>,
+    /// The relays the key's announcer announced through, each with where it saw us, for a
+    /// firewalled server's handshake to offer a client. Kept current by [`Server`].
+    relays: Vec<RelayInfo>,
+    /// Every relay the announcer has used lately, for telling whether a holepunch round came
+    /// through one of ours.
+    all_relay_addresses: HashSet<SocketAddr>,
 }
 
 impl DhtInner {
@@ -396,6 +418,9 @@ impl DhtInner {
             answered_handshakes: Default::default(),
             firewalled: true,
             firewall_check: None,
+            pending_holepunches: Default::default(),
+            next_holepunch_id: 0,
+            punch_timing: PunchTiming::default(),
         })
     }
 
@@ -441,7 +466,41 @@ impl DhtInner {
 
     fn add_listening_key(&mut self, keypair: Keypair, tx: mpsc::Sender<Result<Connection>>) {
         let target = IdBytes(generic_hash(&*keypair.public));
-        self.listening_keypairs.insert(target, (keypair, tx));
+        self.listening_keypairs.insert(
+            target,
+            Listener {
+                keypair,
+                connections: tx,
+                relays: Vec::new(),
+                all_relay_addresses: HashSet::new(),
+            },
+        );
+    }
+
+    /// Keep a listening key's relays current, from its announcer.
+    pub(crate) fn set_listener_relays(
+        &mut self,
+        target: &IdBytes,
+        relays: Vec<RelayInfo>,
+        all_relay_addresses: HashSet<SocketAddr>,
+    ) {
+        if let Some(listener) = self.listening_keypairs.get_mut(target) {
+            listener.relays = relays;
+            listener.all_relay_addresses = all_relay_addresses;
+        }
+    }
+
+    /// Drive every pending holepunch, dropping those that have ended.
+    fn poll_pending_holepunches(&mut self, cx: &mut Context<'_>) {
+        let rpc = self.rpc.clone();
+        self.pending_holepunches
+            .retain(|id, pending| match pending.poll(cx, &rpc) {
+                Poll::Ready(ended) => {
+                    debug!(id, ?ended, "pending holepunch ended");
+                    false
+                }
+                Poll::Pending => true,
+            });
     }
 
     #[instrument(skip_all, err)]
@@ -769,7 +828,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
     /// Like JS, anything this node cannot act on is dropped without an answer: the sender's
     /// request times out, and a peer cannot make this node fail by sending one.
     fn on_peer_holepunch(
-        &self,
+        &mut self,
         request: &RequestMsgData,
         from_peer: &Peer,
         socket: SocketId,
@@ -795,14 +854,10 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 self.on_peer_holepunch_as_relay_from_client(request, holepunch, sender_addr, socket)
             }
             HandshakeSteps::FromRelay
-                if target.is_some_and(|target| self.listening_keypairs.contains_key(&target)) =>
+                if let Some(target) = target
+                    && self.listening_keypairs.contains_key(&target) =>
             {
-                // TODO slices D and E: decrypt the payload, consult the puncher for this
-                // connection, and answer FROM_SERVER back through the relay.
-                warn!(
-                    from = %sender_addr,
-                    "dropped a PEER_HOLEPUNCH for a key we listen on: punching is not implemented yet"
-                );
+                self.on_peer_holepunch_as_server(request, &holepunch, target, sender_addr);
                 Ok(())
             }
             HandshakeSteps::FromServer => {
@@ -814,6 +869,49 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 debug!(?mode, from = %sender_addr, "dropped a PEER_HOLEPUNCH we have no part in");
                 Ok(())
             }
+        }
+    }
+
+    /// A client's holepunch round, forwarded by a relay, for a key we listen on. JS's
+    /// `_onpeerholepunch` up to the point it has a round to answer; anything it cannot use is
+    /// dropped without an answer, as JS drops it.
+    fn on_peer_holepunch_as_server(
+        &mut self,
+        request: &RequestMsgData,
+        holepunch: &Holepunch,
+        target: IdBytes,
+        relay: SocketAddrV4,
+    ) {
+        let Some(client_address) = holepunch.peer_address else {
+            debug!(from = %relay, "dropped a FROM_RELAY PEER_HOLEPUNCH with no client address");
+            return;
+        };
+        let through_our_relay = self
+            .listening_keypairs
+            .get(&target)
+            .is_some_and(|listener| {
+                listener
+                    .all_relay_addresses
+                    .contains(&SocketAddr::V4(relay))
+            });
+        let Some(pending) = self.pending_holepunches.get_mut(&holepunch.id) else {
+            debug!(id = holepunch.id, from = %relay, "dropped a PEER_HOLEPUNCH for no pending holepunch");
+            return;
+        };
+        let Some(remote) = pending.payload().decrypt(&holepunch.payload) else {
+            debug!(id = holepunch.id, from = %relay, "dropped a PEER_HOLEPUNCH that did not open");
+            return;
+        };
+        let round = HolepunchRound {
+            request: request.clone(),
+            relay: SocketAddr::V4(relay),
+            client_address,
+            remote,
+            through_our_relay,
+        };
+        if let Some(ended) = pending.on_round(round, &self.rpc) {
+            debug!(id = holepunch.id, ?ended, "pending holepunch ended");
+            self.pending_holepunches.remove(&holepunch.id);
         }
     }
 
@@ -900,12 +998,14 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         let (php, rest) = PeerHandshakePayload::decode(value)?;
         debug_assert!(rest.is_empty());
 
-        let Some((keypair, tx)) = self.listening_keypairs.get(&IdBytes(target)) else {
+        let Some(listener) = self.listening_keypairs.get(&IdBytes(target)) else {
             info!("Relay RX PEER_HANDSHAKE mode = {:?}", php.mode);
             return self.on_peer_handshake_as_relay(request, from_peer, php, socket);
         };
         info!("Server RX PEER_HANDSHAKE mode = {:?}", php.mode);
-        let tx = tx.clone();
+        let keypair = listener.keypair.clone();
+        let tx = listener.connections.clone();
+        let relays = listener.relays.clone();
 
         self.answered_handshakes
             .retain(|_, answered| answered.answered_at.elapsed() < ANSWERED_HANDSHAKE_KEPT_FOR);
@@ -921,8 +1021,16 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
 
         // Build our NoisePayload with our UDX info for the response
         let (firewall, addresses) = self.handshake_firewall_and_addresses()?;
+        // A firewalled server offers to punch, as JS's does whenever it has no reachable
+        // address (`server.js`, `holepunch: ourRemoteAddr ? null : { id, relays }`).
+        let holepunch_id = (firewall != Firewall::Open).then(|| {
+            let id = self.next_holepunch_id;
+            self.next_holepunch_id = self.next_holepunch_id.wrapping_add(1);
+            id
+        });
         let server_np = NoisePayloadBuilder::default()
             .firewall(firewall)
+            .holepunch(holepunch_id.map(|id| HolepunchInfo { id, relays }))
             .addresses4(Some(addresses))
             .udx(Some(
                 UdxInfoBuilder::default()
@@ -985,6 +1093,32 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 )));
             }
         };
+        // Punch unless the client can be reached as it is, or reached us without a relay.
+        // JS's `if (remotePayload.firewall === FIREWALL.OPEN || direct)` in `server.js`.
+        if let Some(id) = holepunch_id
+            && remote_payload.firewall != Firewall::Open
+            && php.mode == HandshakeSteps::FromRelay
+        {
+            debug!(id, from = %from_peer.addr, udx_local_id, udx_remote_id, "server: holepunching for PEER_HANDSHAKE");
+            let pending = self.new_pending_holepunch(
+                id,
+                hs,
+                udx_local_id,
+                udx_remote_id,
+                tx,
+                remote_payload.firewall,
+            )?;
+            self.pending_holepunches.insert(id, pending);
+            self.send_handshake_reply(request, from_peer, &php, noise.clone(), socket)?;
+            self.answered_handshakes.insert(
+                php.noise,
+                AnsweredHandshake {
+                    reply_noise: noise,
+                    answered_at: Instant::now(),
+                },
+            );
+            return Ok(());
+        }
         debug!(
             mode = ?php.mode,
             from = %from_peer.addr,
@@ -1050,6 +1184,34 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 "a server can't answer a handshake in mode {other:?}"
             ))),
         }
+    }
+
+    /// A connection waiting half-open on a socket of its own for the client to punch through,
+    /// with what it needs to answer the client's holepunch rounds.
+    fn new_pending_holepunch(
+        &self,
+        id: usize,
+        cipher: Cipher,
+        udx_local_id: u32,
+        udx_remote_id: u32,
+        listener: mpsc::Sender<Result<Connection>>,
+        remote_firewall: Firewall,
+    ) -> Result<PendingHolepunch> {
+        let socket = self.socket_pool.acquire()?;
+        let connection = Connection::new_with_rpc(cipher, udx_local_id, &socket, self.rpc.clone())?;
+        let handshake_hash = connection.handshake_hash().ok_or_else(|| {
+            Error::PeerHandshakeFailed("the handshake is not complete after the reply".into())
+        })?;
+        Ok(PendingHolepunch::new(
+            id,
+            connection,
+            udx_remote_id,
+            listener,
+            Puncher::new(socket.clone(), Role::Responder, self.punch_timing),
+            NatSampler::new(self.rpc.clone(), socket, true),
+            SecurePayload::new(holepunch_secret(&handshake_hash)),
+            remote_firewall,
+        ))
     }
 
     fn new_connection(
@@ -1276,6 +1438,7 @@ impl Stream for DhtInner {
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => {
                     self.poll_firewall_check(cx);
+                    self.poll_pending_holepunches(cx);
                     return Poll::Pending;
                 }
             };
@@ -2247,6 +2410,378 @@ mod test {
         )?;
 
         assert!(next_message(&mut server, &relay_socket).await.is_none());
+        Ok(())
+    }
+
+    // ---- Server-side holepunching (slice E2) ----
+
+    const SHARED_SECRET: [u8; 32] = [5; 32];
+    const PENDING_ID: usize = 42;
+    const SERVER_UDX_ID: u32 = 1000;
+    const CLIENT_UDX_ID: u32 = 2000;
+
+    fn server_external() -> SocketAddrV4 {
+        "203.0.113.9:4000".parse().unwrap()
+    }
+
+    struct PendingSetup {
+        server: DhtInner,
+        target: [u8; 32],
+        /// The client's half of the sealed negotiation.
+        client: crate::secure_payload::SecurePayload,
+        connections: mpsc::Receiver<Result<Connection>>,
+        puncher_addr: SocketAddr,
+    }
+
+    /// A firewalled server on loopback with one pending holepunch, as if a handshake had
+    /// promised it, whose socket analysis says it is behind a consistent NAT at
+    /// [`server_external`].
+    async fn server_with_pending_holepunch() -> Result<PendingSetup> {
+        let mut config = DhtConfig::default()
+            .empty_bootstrap_nodes()
+            .bind("127.0.0.1:0")?;
+        config.socket_factory = dht_rpc::SocketFactory::new(|| udx::UdxSocket::bind("127.0.0.1:0"));
+        let mut server = DhtInner::with_config(config).await?;
+        let keypair = Keypair::default();
+        let target = generic_hash(&*keypair.public);
+        let (tx, connections) = mpsc::channel(8);
+        server.add_listening_key(keypair, tx.clone());
+
+        let socket = server.socket_pool.acquire()?;
+        let puncher_addr = socket.local_addr()?;
+        let cipher = Cipher::new_dht_init(
+            None,
+            &Keypair::default().public,
+            &crate::namespace::PEER_HANDSHAKE,
+        )?;
+        let connection =
+            Connection::new_with_rpc(cipher, SERVER_UDX_ID, &socket, server.rpc.clone())?;
+        let timing = crate::puncher::PunchTiming {
+            probe_interval: Duration::from_millis(50),
+            probe_rounds: 10,
+        };
+        let mut pending = PendingHolepunch::new(
+            PENDING_ID,
+            connection,
+            CLIENT_UDX_ID,
+            tx,
+            Puncher::new(socket.clone(), Role::Responder, timing),
+            NatSampler::new(server.rpc.clone(), socket, true),
+            crate::secure_payload::SecurePayload::new(SHARED_SECRET),
+            Firewall::Consistent,
+        );
+        let mut analysis = crate::nat::Nat::new(true);
+        for reporter in ["198.51.100.1:1", "198.51.100.2:1", "198.51.100.3:1"] {
+            analysis.add(server_external(), reporter.parse().unwrap());
+        }
+        assert_eq!(analysis.firewall(), Firewall::Consistent, "precondition");
+        pending.set_analysis(analysis);
+        server.pending_holepunches.insert(PENDING_ID, pending);
+        Ok(PendingSetup {
+            server,
+            target,
+            client: crate::secure_payload::SecurePayload::new(SHARED_SECRET),
+            connections,
+            puncher_addr,
+        })
+    }
+
+    /// A round as a relay forwards it to the server: FROM_RELAY, with where it saw the client.
+    fn forwarded_round(
+        setup: &PendingSetup,
+        client_address: SocketAddrV4,
+        payload: &crate::cenc::HolepunchPayload,
+    ) -> Result<RequestMsgData> {
+        holepunch_request(
+            &setup.server,
+            setup.target,
+            encoded(&Holepunch {
+                mode: HandshakeSteps::FromRelay,
+                id: PENDING_ID,
+                payload: setup.client.encrypt(payload)?,
+                peer_address: Some(client_address),
+            })?,
+        )
+    }
+
+    fn client_round(
+        round: usize,
+        punching: bool,
+        client_external: SocketAddrV4,
+    ) -> crate::cenc::HolepunchPayloadBuilder {
+        crate::cenc::HolepunchPayloadBuilder::default()
+            .firewall(Firewall::Consistent)
+            .round(round)
+            .punching(punching)
+            .addresses(Some(vec![client_external]))
+    }
+
+    /// Drive `node` until `socket` receives a datagram: its bytes and sender.
+    async fn next_datagram(
+        node: &mut DhtInner,
+        socket: &tokio::net::UdpSocket,
+    ) -> Option<(Vec<u8>, SocketAddr)> {
+        use futures::StreamExt;
+        let mut buf = [0u8; 2048];
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_millis(500)) => None,
+            received = socket.recv_from(&mut buf) => {
+                let (len, from) = received.expect("a stand-in socket should receive");
+                Some((buf[..len].to_vec(), from))
+            }
+            _ = async { while node.next().await.is_some() {} } => None,
+        }
+    }
+
+    /// The answer to a round, as the relay receives it: FROM_SERVER carrying the client's tid,
+    /// sent from the puncher's socket so the relay tells the client where that is.
+    async fn answer_at_relay(
+        setup: &mut PendingSetup,
+        relay_socket: &tokio::net::UdpSocket,
+        round: &RequestMsgData,
+    ) -> (Holepunch, crate::cenc::HolepunchPayload, SocketAddr) {
+        let (bytes, from) = next_datagram(&mut setup.server, relay_socket)
+            .await
+            .expect("the relay should get an answer");
+        let (MsgData::Request(answer), _) = MsgData::decode(&bytes).expect("an rpc message") else {
+            panic!("the answer goes to the relay as a request")
+        };
+        assert_eq!(answer.tid, round.tid, "carries the client's tid");
+        let envelope = holepunch_in(&answer.value);
+        assert_eq!(envelope.mode, HandshakeSteps::FromServer);
+        let sealed = setup
+            .client
+            .decrypt(&envelope.payload)
+            .expect("the client can open the answer");
+        (envelope, sealed, from)
+    }
+
+    #[tokio::test]
+    async fn a_round_is_answered_from_the_puncher_socket() -> Result<()> {
+        let mut setup = server_with_pending_holepunch().await?;
+        let (relay_socket, relay_addr) = stand_in().await?;
+        let (client_socket, client_addr) = stand_in().await?;
+        let payload = client_round(0, false, "203.0.113.7:5000".parse().unwrap())
+            // The client opened a session to the address we gave: fast mode.
+            .remote_address(Some(server_external()))
+            .build()
+            .unwrap();
+        let round = forwarded_round(&setup, client_addr, &payload)?;
+
+        setup.server.on_peer_holepunch(
+            &round,
+            &Peer::from(SocketAddr::V4(relay_addr)),
+            SocketId::MAIN,
+        )?;
+
+        let (envelope, answer, from) = answer_at_relay(&mut setup, &relay_socket, &round).await;
+        assert_eq!(
+            from.port(),
+            setup.puncher_addr.port(),
+            "sent from the puncher's socket"
+        );
+        assert_eq!(
+            envelope.peer_address,
+            Some(client_addr),
+            "tells the relay where the client is"
+        );
+        assert_eq!(answer.error, crate::cenc::holepunch_error::NONE);
+        assert_eq!(answer.firewall, Firewall::Consistent);
+        assert_eq!(answer.addresses, Some(vec![server_external()]));
+        assert!(!answer.punching, "the client is not punching yet");
+        assert_eq!(answer.token, None, "the relay is not one of ours");
+
+        let (punch, punch_from) = next_datagram(&mut setup.server, &client_socket)
+            .await
+            .expect("fast mode punches at the client");
+        assert_eq!(punch, [0]);
+        assert_eq!(punch_from.port(), setup.puncher_addr.port());
+        Ok(())
+    }
+
+    /// Through one of our relays, the answer carries a token; a client that echoes it is
+    /// verified at that host, and once it is punching, so are we.
+    #[tokio::test]
+    async fn an_echoed_token_verifies_the_client_and_punching_starts() -> Result<()> {
+        let mut setup = server_with_pending_holepunch().await?;
+        let (relay_socket, relay_addr) = stand_in().await?;
+        let (_client_socket, client_addr) = stand_in().await?;
+        setup
+            .server
+            .listening_keypairs
+            .get_mut(&IdBytes(setup.target))
+            .unwrap()
+            .all_relay_addresses
+            .insert(SocketAddr::V4(relay_addr));
+        let client_external = SocketAddrV4::new(*client_addr.ip(), 5000);
+
+        let probe = forwarded_round(
+            &setup,
+            client_addr,
+            &client_round(0, false, client_external).build().unwrap(),
+        )?;
+        setup.server.on_peer_holepunch(
+            &probe,
+            &Peer::from(SocketAddr::V4(relay_addr)),
+            SocketId::MAIN,
+        )?;
+        let (_, probe_answer, _) = answer_at_relay(&mut setup, &relay_socket, &probe).await;
+        let token = probe_answer.token.expect("a token, through our own relay");
+
+        let punch = forwarded_round(
+            &setup,
+            client_addr,
+            &client_round(1, true, client_external)
+                .remote_token(Some(token))
+                .build()
+                .unwrap(),
+        )?;
+        setup.server.on_peer_holepunch(
+            &punch,
+            &Peer::from(SocketAddr::V4(relay_addr)),
+            SocketId::MAIN,
+        )?;
+        let (_, punch_answer, _) = answer_at_relay(&mut setup, &relay_socket, &punch).await;
+
+        assert!(punch_answer.punching, "punching back");
+        let pending = &setup.server.pending_holepunches[&PENDING_ID];
+        assert_eq!(
+            pending.remote_addresses(),
+            [crate::puncher::RemoteAddress {
+                addr: SocketAddr::V4(client_external),
+                verified: true
+            }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_gives_up_is_answered_with_an_abort() -> Result<()> {
+        let mut setup = server_with_pending_holepunch().await?;
+        let (relay_socket, relay_addr) = stand_in().await?;
+        let (_client_socket, client_addr) = stand_in().await?;
+        let payload = crate::cenc::HolepunchPayloadBuilder::default()
+            .error(crate::cenc::holepunch_error::ABORTED)
+            .build()
+            .unwrap();
+        let round = forwarded_round(&setup, client_addr, &payload)?;
+
+        setup.server.on_peer_holepunch(
+            &round,
+            &Peer::from(SocketAddr::V4(relay_addr)),
+            SocketId::MAIN,
+        )?;
+
+        assert!(
+            setup.server.pending_holepunches.is_empty(),
+            "the holepunch is over"
+        );
+        let main_port = setup.server.local_addr()?.port();
+        let (_, answer, from) = answer_at_relay(&mut setup, &relay_socket, &round).await;
+        assert_eq!(answer.error, crate::cenc::holepunch_error::ABORTED);
+        assert_eq!(
+            from.port(),
+            main_port,
+            "an abort goes from the main socket, as JS's does"
+        );
+        Ok(())
+    }
+
+    /// The server connects to wherever the client's first UDX packet came from, and hands the
+    /// connection to the listener.
+    #[tokio::test]
+    async fn the_client_s_first_packet_connects_the_server() -> Result<()> {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let mut setup = server_with_pending_holepunch().await?;
+        let client = udx::UdxSocket::bind("127.0.0.1:0")?;
+        let mut client_stream = client.connect(setup.puncher_addr, CLIENT_UDX_ID, SERVER_UDX_ID)?;
+        client_stream.write_all(b"through the hole").await?;
+
+        let connections = &mut setup.connections;
+        let server = &mut setup.server;
+        let connection = tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_millis(500)) => panic!("never handed over"),
+            connection = connections.recv() => connection.expect("the listener is open")?,
+            _ = async { while server.next().await.is_some() {} } => unreachable!(),
+        };
+        assert!(connection.step_ready(), "connected");
+        assert!(server.pending_holepunches.is_empty());
+        Ok(())
+    }
+
+    /// A handshake as a relay forwards it, from a client saying `firewall`.
+    fn relayed_client_handshake(
+        server: &DhtInner,
+        server_key: &PublicKey,
+        firewall: Firewall,
+    ) -> Result<RequestMsgData> {
+        let mut client_cipher =
+            Cipher::new_dht_init(None, server_key, &crate::namespace::PEER_HANDSHAKE)?;
+        let client_payload = NoisePayloadBuilder::default()
+            .firewall(firewall)
+            .addresses4(Some(vec!["127.0.0.1:1".parse().unwrap()]))
+            .udx(Some(
+                UdxInfoBuilder::default()
+                    .reusable_socket(false)
+                    .id(1)
+                    .build()?,
+            ))
+            .build()?
+            .to_encoded_bytes()?;
+        client_cipher.handshake_start(&client_payload)?;
+        let noise = client_cipher
+            .get_next_sendable_message()?
+            .expect("starting a handshake queues its first message");
+        let value = PeerHandshakePayloadBuilder::default()
+            .mode(HandshakeSteps::FromRelay)
+            .noise(noise)
+            .peer_address(Some("127.0.0.1:1".parse().unwrap()))
+            .build()?
+            .to_encoded_bytes()?;
+        Ok(RequestMsgData {
+            tid: 1,
+            to: Peer::new(server.local_addr()?),
+            command: commands::PEER_HANDSHAKE,
+            id: None,
+            token: None,
+            target: Some(generic_hash(&**server_key)),
+            value: Some(value.to_vec()),
+        })
+    }
+
+    /// A firewalled server punches for a client that cannot be reached as it is, and connects
+    /// straight to one that can, as JS's does.
+    #[tokio::test]
+    async fn a_firewalled_server_punches_only_for_clients_that_need_it() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (_relay_socket, relay) = client_socket();
+        assert!(server.firewalled, "precondition");
+
+        server.on_peer_handshake(
+            &relayed_client_handshake(&server, &keypair.public, Firewall::Open)?,
+            &relay,
+            SocketId::MAIN,
+        )?;
+        assert!(
+            server.pending_holepunches.is_empty(),
+            "an open client is dialled"
+        );
+        assert_eq!(server.pending_connections.len(), 1);
+
+        server.on_peer_handshake(
+            &relayed_client_handshake(&server, &keypair.public, Firewall::Unknown)?,
+            &relay,
+            SocketId::MAIN,
+        )?;
+        assert_eq!(
+            server.pending_holepunches.len(),
+            1,
+            "a firewalled client is punched to"
+        );
+        assert_eq!(server.pending_connections.len(), 1);
         Ok(())
     }
 }

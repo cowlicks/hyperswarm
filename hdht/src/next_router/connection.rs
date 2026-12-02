@@ -201,6 +201,21 @@ impl Connection {
     pub fn set_step(&self, step: ConnStep) {
         w!(self).step = step;
     }
+    /// Where the first UDX packet for this connection came from, while it is not connected
+    /// yet. A holepunching server connects to wherever the client's traffic comes from, as
+    /// JS's does through libudx's `firewall` hook. An error once connected.
+    pub(crate) fn poll_first_packet_from(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<SocketAddr, Error>> {
+        match &self.inner.read().unwrap().step {
+            ConnStep::Start(half_open) => half_open.poll_first_packet_from(cx).map_err(Error::from),
+            ConnStep::Ready | ConnStep::Failed => Poll::Ready(Err(Error::PeerHandshakeFailed(
+                "the connection is no longer waiting for its first packet".into(),
+            ))),
+        }
+    }
+
     pub fn connect(&self, addr: SocketAddr, remote_id: u32) -> Result<(), Error> {
         w!(self).connect(addr, remote_id)
     }

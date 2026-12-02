@@ -101,6 +101,10 @@ impl Puncher {
         self.remote_addresses = remote_addresses;
     }
 
+    pub fn remote_addresses(&self) -> &[RemoteAddress] {
+        &self.remote_addresses
+    }
+
     /// Whether `host` is among the remote addresses already verified. JS's `_isVerified`.
     pub fn is_verified(&self, host: std::net::IpAddr) -> bool {
         self.remote_addresses
