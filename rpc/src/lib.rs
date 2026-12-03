@@ -1911,23 +1911,16 @@ impl RpcInner {
             QueryEvent::RemoveNode { id } => {
                 self.remove_peer(&id);
             }
-            QueryEvent::MissingRoundtripToken { .. } => {
+            QueryEvent::MissingRoundtripToken { peer } => {
                 // TODO
+                error!(
+                    "TODO Idk what to do with QueryEvent::MissingRoundtripToken
+peer: {peer:?}"
+                )
             }
-            _ => {
+            QueryEvent::Commit(_) => {
                 todo!()
-            } /*
-              QueryEvent::Update {
-                  peer,
-                  command,
-                  target,
-                  value,
-                  token,
-              } => {
-                  self.io
-                      .update(command, Some(target), value, peer, token, id);
-              }
-              */
+            }
         }
     }
 
