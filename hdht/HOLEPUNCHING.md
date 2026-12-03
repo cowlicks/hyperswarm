@@ -497,10 +497,24 @@ socket fails the random-server test.
 Not ported: JS's `dht.stats` (the `punches.consistent` / `punches.random` counters); Rust has
 no stats object at all yet.
 
+**F3 done: two random NATs.** There is no strategy, and both ends learn it from the probe
+round. As in JS, the server says so first: told the client is random too, it counts its own
+socket as unstable (JS's `_unstable`) and aborts the round, so the client fails with
+`REMOTE_ABORTED`. The client's own check (`HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`, sent to the server
+as an abort) is the backstop for a server that does not refuse. Errors from the rounds now carry
+JS's names (`REMOTE_ABORTED`, `HOLEPUNCH_PROBE_TIMEOUT`, `HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`,
+`HOLEPUNCH_ABORTED`, `REMOTE_NOT_HOLEPUNCHING`, `REMOTE_NOT_HOLEPUNCHABLE`), and the server's log
+says when both NATs are random. Not ported: JS's server first re-rolls its socket
+(`analyze(true)`, `_reopen`) in the hope of a better mapping.
+
+Test, on `tapnat`: two symmetric NATs give up with `REMOTE_ABORTED` within half a second.
+Control: a server that does not refuse leaves the client to give up with
+`HOLEPUNCH_DOUBLE_RANDOMIZED_NATS`, which fails the test.
+
 ### Slice G: case Random + Random
 
-Refuse, and relay instead. Mostly about making the refusal explicit and observable rather
-than an accidental timeout.
+Refuse, and relay instead. The refusal is done (F3, above). Relaying instead needs blind relays
+(`relayThrough`), which Rust does not have; see `../../TODO.md`.
 
 ## Testing
 

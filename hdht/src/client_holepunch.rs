@@ -203,13 +203,17 @@ impl Rounds {
                 || self.analysis.firewall() == Firewall::Unknown
             {
                 return Err(Error::HolepunchFailed(
-                    "probe timed out: a NAT is still unknown".into(),
+                    "HOLEPUNCH_PROBE_TIMEOUT: a NAT is still unknown".into(),
                 ));
             }
             if self.remote_firewall == Firewall::Random
                 && self.analysis.firewall() == Firewall::Random
             {
-                return Err(Error::HolepunchFailed("both NATs are random".into()));
+                // No strategy: guessing a port on each side at once is hopeless. JS gives up
+                // here too, once the probe round has told it the server's NAT.
+                return Err(Error::HolepunchFailed(
+                    "HOLEPUNCH_DOUBLE_RANDOMIZED_NATS: both NATs are random".into(),
+                ));
             }
             return Ok((reply.remote.token, reply.server_address));
         }
@@ -260,7 +264,7 @@ impl Rounds {
             .ok_or_else(|| Error::HolepunchFailed("the server's answer did not open".into()))?;
         if remote.error != holepunch_error::NONE {
             return Err(Error::HolepunchFailed(format!(
-                "the server gave up with error {}",
+                "REMOTE_ABORTED: the server gave up with error {}",
                 remote.error
             )));
         }
@@ -379,16 +383,32 @@ mod test {
     /// has sent to, neither reachable by the other. The client finds the server through the
     /// DHT, the two agree through relays where to aim, punch, and talk directly.
     /// Behind two NATs that each pick a fresh port per destination there is nothing to aim
-    /// at, and no strategy for it until slice G: the client gives up and `connect` fails
-    /// rather than hanging.
+    /// at, and both sides know it after the probe round. The server says so first: told the
+    /// client is random too, it aborts the round, as JS's does, and the client gives up with
+    /// `REMOTE_ABORTED` rather than punching hopelessly or hanging. (A blind relay could carry
+    /// the connection instead; Rust has none yet.)
     #[tokio::test]
-    async fn two_peers_behind_symmetric_nats_fail_to_connect() -> Result<()> {
+    async fn two_peers_behind_symmetric_nats_give_up_after_the_probe_round() -> Result<()> {
         let (_public, server, client) =
             natted_pair(NatConfig::symmetric(), NatConfig::symmetric()).await?;
+        let started = tokio::time::Instant::now();
         let outcome = try_to_connect(&server, &client).await?;
+        let Err(crate::Error::HolepunchFailed(reason)) = outcome else {
+            panic!("expected the holepunch to give up: {outcome:?}");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "REMOTE_ABORTED: the server gave up with error {}",
+                crate::cenc::holepunch_error::ABORTED
+            )
+        );
+        // Each peer the lookup finds gets a probe round and no punch. A punch would take
+        // `fast()`'s 5000 guesses, about 5 s, per peer.
         assert!(
-            outcome.is_err(),
-            "connected through two symmetric NATs: {outcome:?}"
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
         );
         Ok(())
     }

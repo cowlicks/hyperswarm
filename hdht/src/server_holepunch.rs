@@ -255,14 +255,22 @@ impl PendingHolepunch {
         }
 
         let local_firewall = analysis.firewall();
-        let unstable = local_firewall == Firewall::Unknown
-            || (self.remote_firewall == Firewall::Random && local_firewall == Firewall::Random);
+        let both_random =
+            self.remote_firewall == Firewall::Random && local_firewall == Firewall::Random;
+        let unstable = local_firewall == Firewall::Unknown || both_random;
         if unstable && !self.remote_punching {
-            // JS re-rolls the socket here first (`analyze(true)`); not ported.
+            // JS re-rolls the socket here first (`analyze(true)`), hoping for a better NAT
+            // mapping; not ported.
             debug!(
                 id = self.id,
                 ?local_firewall,
-                "server puncher: our socket is not stable enough to punch from"
+                remote_firewall = ?self.remote_firewall,
+                "server puncher: {}",
+                if both_random {
+                    "both NATs are random, nothing to punch with"
+                } else {
+                    "our NAT is still unknown, nothing to punch with"
+                }
             );
             return Some(self.abort(&request, relay, client_address, rpc));
         }
