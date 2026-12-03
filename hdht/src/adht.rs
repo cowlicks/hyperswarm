@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    net::{SocketAddr, SocketAddrV4, ToSocketAddrs},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
     pin::Pin,
     sync::{
         Arc, RwLock,
@@ -11,9 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{
-    mpsc,
-    oneshot::{self},
+use tokio::{
+    sync::{
+        mpsc,
+        oneshot::{self},
+    },
+    time::Sleep,
 };
 
 use compact_encoding::CompactEncoding;
@@ -154,10 +157,10 @@ impl Dht {
         self.inner.read().unwrap().bootstrap()
     }
     /// Whether strangers may be unable to reach this node unsolicited. `true` until a check
-    /// run after bootstrapping finds otherwise, and handshakes say `Open` only once it is
-    /// `false`. JS's `dht.firewalled`.
+    /// finds otherwise (one after bootstrapping, then now and again while it stays `true`),
+    /// and handshakes say `Open` only once it is `false`. JS's `dht.firewalled`.
     pub fn firewalled(&self) -> bool {
-        self.inner.read().unwrap().firewalled
+        self.inner.read().unwrap().rpc.is_firewalled()
     }
     /// Connect to a peer by their public key.
     ///
@@ -371,13 +374,20 @@ pub struct DhtInner {
     answered_handshakes: HashMap<Vec<u8>, AnsweredHandshake>,
     /// Sockets for connections to talk from. Every connection rides the main socket for now.
     socket_pool: SocketPool,
-    /// Whether strangers may be unable to reach us unsolicited. Assumed until a
-    /// [`FirewallCheck`] says otherwise, as JS assumes.
-    firewalled: bool,
-    /// Whether to check at all. See [`DhtConfig::check_firewall`].
+    /// Whether to check at all. See [`DhtConfig::check_firewall`]. Whether we are firewalled
+    /// lives in [`Rpc::is_firewalled`], since it decides whether the node may settle on an id.
     check_firewall: bool,
-    /// Started once the node has bootstrapped and has nodes to ask.
+    /// Started once the node has bootstrapped and has nodes to ask, and again by
+    /// `firewall_recheck` while the node stays firewalled.
     firewall_check: Option<FirewallCheck>,
+    /// When a firewalled node checks again, as JS's `_ontick` does once `_stableTicks` runs
+    /// out. A first check can fail on lost packets, and a node can move to a better network.
+    firewall_recheck: Option<Pin<Box<Sleep>>>,
+    /// See [`DhtConfig::firewall_recheck_interval`].
+    firewall_recheck_interval: Duration,
+    /// The external host when the timer last started a check. JS's `_lastHost`: a node
+    /// that is still on the same network does not check again.
+    host_at_last_recheck: Option<Ipv4Addr>,
     /// Connections we are punching through to, as a firewalled server, by holepunch id.
     pending_holepunches: HashMap<usize, PendingHolepunch>,
     /// The id the next handshake that offers a holepunch gets.
@@ -409,6 +419,7 @@ impl DhtInner {
 
         let socket_factory = config.socket_factory.clone();
         let check_firewall = config.check_firewall;
+        let firewall_recheck_interval = config.firewall_recheck_interval;
         let rpc = Rpc::with_config(config).await?;
         Ok(Self {
             socket_pool: SocketPool::new(rpc.clone(), socket_factory),
@@ -420,9 +431,11 @@ impl DhtInner {
             peer_records: PeerRecordCache::new(),
             peer_router: PeerRouter::new(),
             answered_handshakes: Default::default(),
-            firewalled: true,
             check_firewall,
             firewall_check: None,
+            firewall_recheck: None,
+            firewall_recheck_interval,
+            host_at_last_recheck: None,
             pending_holepunches: Default::default(),
             next_holepunch_id: 0,
             punch_timing: PunchTiming::default(),
@@ -437,7 +450,7 @@ impl DhtInner {
         let SocketAddr::V4(bound) = self.rpc.local_addr()? else {
             return Err(Error::Ipv6NotSupported);
         };
-        let reachable = reachable_address(&self.rpc, self.firewalled);
+        let reachable = reachable_address(&self.rpc, self.rpc.is_firewalled());
         let mut addresses: Vec<SocketAddrV4> = reachable.into_iter().collect();
         if !bound.ip().is_unspecified() && reachable != Some(bound) {
             addresses.push(bound);
@@ -450,15 +463,51 @@ impl DhtInner {
         Ok((firewall, addresses))
     }
 
-    /// Drive the firewall check, if one is running, and take its verdict when it lands.
+    /// Drive the firewall check, if one is running, and take its verdict when it lands. A
+    /// firewalled verdict sets the timer for the next check; when that fires, check again.
     fn poll_firewall_check(&mut self, cx: &mut Context<'_>) {
-        let Some(check) = self.firewall_check.as_mut() else {
-            return;
-        };
-        if let Poll::Ready(firewalled) = Pin::new(check).poll(cx) {
-            self.firewalled = firewalled;
-            self.firewall_check = None;
+        loop {
+            if let Some(check) = self.firewall_check.as_mut() {
+                let Poll::Ready(firewalled) = Pin::new(check).poll(cx) else {
+                    return;
+                };
+                self.firewall_check = None;
+                if !firewalled {
+                    self.rpc.clear_firewalled();
+                    return;
+                }
+                self.schedule_firewall_recheck();
+            }
+            let Some(timer) = self.firewall_recheck.as_mut() else {
+                return;
+            };
+            if timer.as_mut().poll(cx).is_pending() {
+                return;
+            }
+            self.firewall_recheck = None;
+            let host = self.rpc.own_address().map(|address| *address.ip());
+            if host.is_some() && host == self.host_at_last_recheck {
+                tracing::debug!(
+                    ?host,
+                    "still on the same network, not checking the firewall again"
+                );
+                self.schedule_firewall_recheck();
+                continue;
+            }
+            self.host_at_last_recheck = host;
+            self.firewall_check = Some(FirewallCheck::new(&self.rpc, &self.socket_pool));
         }
+    }
+
+    /// JS waits `STABLE_TICKS` before its first check after bootstrapping, and three times
+    /// that (`MORE_STABLE_TICKS`) once it has checked on a timer.
+    fn schedule_firewall_recheck(&mut self) {
+        let wait = if self.host_at_last_recheck.is_some() {
+            3 * self.firewall_recheck_interval
+        } else {
+            self.firewall_recheck_interval
+        };
+        self.firewall_recheck = Some(Box::pin(tokio::time::sleep(wait)));
     }
     /// Get underlying [`Rpc`]
     pub(crate) fn get_rpc(&self) -> Rpc {
@@ -1397,7 +1446,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             rpc: self.rpc.clone(),
             socket_pool: self.socket_pool.clone(),
             target: IdBytes(generic_hash(&*remote_public_key)),
-            firewalled: self.firewalled,
+            firewalled: self.rpc.is_firewalled(),
             reachable: firewall == Firewall::Open,
             punch_timing: self.punch_timing,
         })
@@ -1453,9 +1502,14 @@ impl Stream for DhtInner {
             match event {
                 dht_rpc::RpcEvent::CustomRequest(request) => self.on_request(request)?,
                 dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
-                // JS checks as part of bootstrapping, once it has nodes to ask.
+                // JS checks as part of bootstrapping, once it has nodes to ask. Settling on an
+                // id bootstraps again, by which time there is nothing left to check.
                 dht_rpc::RpcEvent::Bootstrapped(_) => {
-                    if self.check_firewall && self.firewall_check.is_none() {
+                    if self.check_firewall
+                        && self.rpc.is_firewalled()
+                        && self.firewall_check.is_none()
+                        && self.firewall_recheck.is_none()
+                    {
                         self.firewall_check =
                             Some(FirewallCheck::new(&self.rpc, &self.socket_pool));
                     }
@@ -2110,11 +2164,14 @@ mod test {
     }
 
     /// A server listening on a fresh key, with the channel its connections arrive on.
+    /// A firewalled server: told an address, so it has one to put in handshakes, but not
+    /// taken to be reachable on it.
     async fn server() -> Result<(DhtInner, Keypair, mpsc::Receiver<Result<Connection>>)> {
         let mut server = DhtInner::with_config(
             DhtConfig::default()
                 .empty_bootstrap_nodes()
-                .set_address("127.0.0.1:0".parse().unwrap()),
+                .set_address("127.0.0.1:0".parse().unwrap())
+                .set_firewalled(true),
         )
         .await?;
         let keypair = Keypair::default();
@@ -2266,7 +2323,7 @@ mod test {
     async fn a_firewalled_node_says_unknown_and_gives_its_bound_address() -> Result<()> {
         let (node, bound) = lone_node().await?;
         node.rpc.set_address(bound);
-        assert!(node.firewalled, "assumed until checked");
+        assert!(node.rpc.is_firewalled(), "assumed until checked");
         assert_eq!(
             node.handshake_firewall_and_addresses()?,
             (Firewall::Unknown, vec![bound])
@@ -2276,9 +2333,9 @@ mod test {
 
     #[tokio::test]
     async fn a_node_that_passed_the_check_says_open_with_its_address() -> Result<()> {
-        let (mut node, bound) = lone_node().await?;
+        let (node, bound) = lone_node().await?;
         node.rpc.set_address(bound);
-        node.firewalled = false;
+        node.rpc.clear_firewalled();
         assert_eq!(
             node.handshake_firewall_and_addresses()?,
             (Firewall::Open, vec![bound]),
@@ -2290,10 +2347,10 @@ mod test {
     /// JS's `remoteAddress()` is null when the external port differs from the bound one.
     #[tokio::test]
     async fn a_remapped_port_is_not_open_even_when_unfirewalled() -> Result<()> {
-        let (mut node, bound) = lone_node().await?;
+        let (node, bound) = lone_node().await?;
         node.rpc
             .set_address(SocketAddrV4::new(*bound.ip(), bound.port().wrapping_add(1)));
-        node.firewalled = false;
+        node.rpc.clear_firewalled();
         assert_eq!(
             node.handshake_firewall_and_addresses()?,
             (Firewall::Unknown, vec![bound])
@@ -2896,7 +2953,7 @@ mod test {
     async fn a_firewalled_server_punches_only_for_clients_that_need_it() -> Result<()> {
         let (mut server, keypair, _connections) = server().await?;
         let (_relay_socket, relay) = client_socket();
-        assert!(server.firewalled, "precondition");
+        assert!(server.rpc.is_firewalled(), "precondition");
         let target = IdBytes(generic_hash(&*keypair.public));
         let relay_info = RelayInfo {
             relay_address: "198.51.100.1:49737".parse().unwrap(),
@@ -2937,6 +2994,95 @@ mod test {
             server.pending_holepunches.len(),
             2,
             "with no relays to offer it still punches, as JS's does; the client dials instead"
+        );
+        Ok(())
+    }
+
+    /// Drive `node`, and `other` too when given, until `done` holds for `node` or `within`
+    /// runs out. Says whether `done` came to hold. A node nobody drives answers nothing, as
+    /// if every packet to it were lost.
+    async fn drive_until(
+        node: &mut DhtInner,
+        mut other: Option<&mut DhtInner>,
+        done: impl Fn(&DhtInner) -> bool,
+        within: Duration,
+    ) -> bool {
+        let driving = std::future::poll_fn(|cx| {
+            while let Poll::Ready(Some(_)) = Pin::new(&mut *node).poll_next(cx) {}
+            if let Some(other) = other.as_deref_mut() {
+                while let Poll::Ready(Some(_)) = Pin::new(&mut *other).poll_next(cx) {}
+            }
+            if done(node) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::time::timeout(within, driving).await.is_ok()
+    }
+
+    /// A first check can fail on packets lost along the way. A firewalled node checks again
+    /// later, as JS's does, and settles on an id once a check passes.
+    #[tokio::test]
+    async fn a_firewalled_node_checks_again_and_settles_once_reachable() -> Result<()> {
+        let mut bootstrap = DhtInner::with_config(
+            DhtConfig::default()
+                .set_firewalled(false)
+                .empty_bootstrap_nodes()
+                .bind("127.0.0.1:0")?,
+        )
+        .await?;
+        let SocketAddr::V4(bootstrap_addr) = bootstrap.local_addr()? else {
+            panic!("bound a v4 address")
+        };
+        bootstrap.rpc.set_address(bootstrap_addr);
+
+        let recheck_interval = Duration::from_millis(500);
+        let mut config = DhtConfig::default()
+            .add_bootstrap_node(bootstrap_addr)
+            .bind("127.0.0.1:0")?;
+        config.firewall_recheck_interval = recheck_interval;
+        let mut node = DhtInner::with_config(config).await?;
+
+        assert!(
+            drive_until(
+                &mut node,
+                Some(&mut bootstrap),
+                |node| node.firewall_check.is_some(),
+                Duration::from_secs(5),
+            )
+            .await,
+            "the node should bootstrap and start its first check"
+        );
+
+        // The bootstrap node goes quiet, so none of the check's pings get through.
+        assert!(
+            drive_until(
+                &mut node,
+                None,
+                |node| node.firewall_check.is_none(),
+                Duration::from_secs(5),
+            )
+            .await,
+            "the first check should give up"
+        );
+        assert!(node.rpc.is_firewalled(), "nothing got through");
+        assert!(node.rpc.is_ephemeral(), "a firewalled node stays ephemeral");
+        assert!(node.firewall_recheck.is_some(), "another check is due");
+
+        assert!(
+            drive_until(
+                &mut node,
+                Some(&mut bootstrap),
+                |node| !node.rpc.is_firewalled(),
+                recheck_interval + Duration::from_secs(5),
+            )
+            .await,
+            "the next check should find the node reachable"
+        );
+        assert!(
+            !node.rpc.is_ephemeral(),
+            "a reachable node settles on an id"
         );
         Ok(())
     }

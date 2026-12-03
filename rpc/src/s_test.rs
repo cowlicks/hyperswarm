@@ -23,6 +23,7 @@ pub fn log() {
 #[ignore] // slow??? also should be integration test
 async fn bootstrap() -> crate::Result<()> {
     let conf = DhtConfig::default()
+        .set_firewalled(false)
         .add_bootstrap_node(DEFAULT_BOOTSTRAP[0].to_socket_addrs()?.last().unwrap());
 
     let mut rpc = RpcInner::with_config(conf).await?;
@@ -45,6 +46,7 @@ async fn bootstrap() -> crate::Result<()> {
 #[ignore]
 async fn ping() -> crate::Result<()> {
     let conf = DhtConfig::default()
+        .set_firewalled(false)
         .add_bootstrap_node(DEFAULT_BOOTSTRAP[0].to_socket_addrs()?.last().unwrap());
 
     let mut rpc = RpcInner::with_config(conf).await?;

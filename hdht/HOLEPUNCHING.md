@@ -200,9 +200,9 @@ behind a NAT it told clients to dial an address they could not reach.
   drops holepunch rounds until slice E, so the client would time out where today it dials the
   server directly. It goes in with slice E.
 - **The check runs once**, when rpc first reports itself bootstrapped. JS checks again on
-  stable ticks, so a fluke failure is not permanent there.
+  stable ticks, so a fluke failure is not permanent there. (Fixed in E4 part 2.)
 - **Firewalled nodes still take up ids.** Whether to keep them ephemeral, as JS does, is a
-  separate decision.
+  separate decision. (Decided and done in E4 part 2: they stay ephemeral.)
 
 Tests: on `tapnat`, a node with a public address is open with its address, and nodes behind a
 port-restricted cone and a full cone are firewalled. Both NATs preserve ports, which is where
@@ -277,7 +277,7 @@ throws so it is safe to run in the background". This project forbids that
 | E1 | Per-socket holepunch inbox; `SocketRef::send_holepunch` (low TTL too); the puncher's consistent probe; in async-udx, a half-open stream's first sender | On `tapnat`: two port-restricted cones punch through to each other; two symmetric NATs give up; unverified addresses still get through on rounds 4 and 8. In async-udx: a half-open stream learns its first sender, connects to it, and reads what came before |
 | E2 | Server side: a puncher and `SecurePayload` per pending holepunch, the `holepunch` field in the handshake when firewalled, `FROM_RELAY` answered, fast mode, the UDX stream connected on the first punch | Unit tests on the round handling; on `tapnat` with a scripted client |
 | E3 | Client side: probe round, punch round, the UDX stream on the puncher's socket; an honest client handshake | On `tapnat`: Rust client and Rust server behind two cones, through a public relay |
-| E4 | Interop and leftovers: JS client to Rust server and back; re-running the firewall check | `rusty_nodejs_repl` tests |
+| E4 | Interop and leftovers: JS client to Rust server and back; re-running the firewall check; firewalled nodes ephemeral | `rusty_nodejs_repl` tests; loopback re-check test |
 
 Progress: **E1 done.** Negative controls: a server that never probes leaves the client
 unreached, never sending to unverified addresses fails the unverified test, and in
@@ -384,6 +384,40 @@ The async-udx change is async-udx `901b74d`, on its `main`, which swarm builds a
 `paths = [..]` pointed both this workspace's `udx` and `tapnat`'s at that worktree, since
 `[patch]` cannot reach `tapnat`'s path dependency. Worth knowing for the next async-udx change.) Not yet
 ported: JS's `_reopen` (re-rolling an unstable socket, mostly for mobile networks).
+
+**E4, part 2: firewalled nodes stay ephemeral, and check again.** In JS (`dht-rpc`'s
+`_updateNetworkState`) an adaptive node becomes persistent, taking up an id, only once a
+firewall check passes; a firewalled node stays ephemeral, and other nodes keep it out of
+their routing tables, where it would be a dead entry. Now the same here:
+
+- **rpc holds `firewalled`** (`DhtConfig::firewalled`, `Rpc::is_firewalled`,
+  `Rpc::clear_firewalled`), because it decides whether the node may settle on an id. It
+  defaults to `true`, as JS's does. rpc cannot check it itself, since the check needs a socket
+  that never sends, so hyperdht checks and clears it. A bootstrap node, or any node on a test
+  network known to be reachable, says so with `set_firewalled(false)`, as JS's bootstrapper and
+  testnet nodes pass `firewalled: false`. Like JS, a node never becomes firewalled again.
+- **A firewalled node checks again** (`DhtInner::poll_firewall_check`): after
+  `DhtConfig::firewall_recheck_interval` (20 minutes, JS's `STABLE_TICKS`), then three times
+  that (`MORE_STABLE_TICKS`), skipping a check while its external host is the one it last
+  checked from (JS's `_lastHost`).
+- **The check tops up its list with the bootstrap nodes** when it knows fewer than 5, as JS's
+  `_checkIfFirewalled` does. Without that, a node whose pings went unanswered had dropped
+  those nodes from its table and had nobody left to ask. Unlike JS, it skips a bootstrap node
+  already on the list, which JS would ask twice and count twice.
+
+Test: on loopback, a node whose bootstrap node goes quiet during its first check is left
+firewalled and ephemeral; with the bootstrap node answering again, the timer's check clears
+`firewalled` and the node settles. A timer that fires without starting a check fails it, and
+so did the check before the bootstrap top-up. In rpc, a firewalled node stays ephemeral until
+`clear_firewalled`.
+
+Still different from JS:
+- **A reachable node settles as soon as its check passes.** JS's adaptive node stays
+  ephemeral for `STABLE_TICKS` (about 20 minutes) even when reachable, "if nothing major bad
+  happens"; Rust settles at once, as it did before this slice. Open question whether to add
+  the wait.
+- **No wakeup handling.** JS notices the machine slept (a tick far later than expected),
+  forgets `_lastHost` and pings everything; Rust has no equivalent yet.
 
 ### Slice F: cases Consistent + Random both ways
 

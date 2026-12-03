@@ -23,9 +23,11 @@ pub struct RustTestnet {
 impl RustTestnet {
     /// Create a new testnet with the specified number of nodes (in addition to the bootstrap node).
     pub async fn new(node_count: usize) -> Result<Self> {
-        // Create bootstrap node bound to localhost with no external bootstrap
+        // Create bootstrap node bound to localhost with no external bootstrap. It has nobody
+        // to ask whether strangers can reach it, so it is told, as JS's bootstrapper is.
         let mut bootstrap = Dht::with_config(
             DhtConfig::default()
+                .set_firewalled(false)
                 .empty_bootstrap_nodes()
                 .bind("127.0.0.1:0")?,
         )

@@ -19,6 +19,7 @@ const ECHO: Command = Command::External(ExternalCommand(3));
 async fn a_custom_command_query_walks_past_its_seed_node() -> Result<()> {
     let bootstrap = Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .empty_bootstrap_nodes()
             .bind("127.0.0.1:0")?,
     )
@@ -55,6 +56,7 @@ async fn scenario(bootstrap_addr: SocketAddr) -> Result<HashSet<SocketAddr>> {
         nodes.push(
             Rpc::with_config(
                 DhtConfig::default()
+                    .set_firewalled(false)
                     .add_bootstrap_node(bootstrap_addr)
                     .bind("127.0.0.1:0")?,
             )
@@ -67,6 +69,7 @@ async fn scenario(bootstrap_addr: SocketAddr) -> Result<HashSet<SocketAddr>> {
     // have learned about from a reply.
     let querier = Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .add_bootstrap_node(bootstrap_addr)
             .bind("127.0.0.1:0")?,
     )

@@ -45,6 +45,7 @@ enum Busy {
 async fn assert_none_dropped_while(busy: Busy) -> Result<()> {
     let bootstrap = Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .empty_bootstrap_nodes()
             .bind("127.0.0.1:0")?,
     )
@@ -151,6 +152,7 @@ async fn hammer(rpc: &Rpc, server_addr: SocketAddr) {
 async fn node(bootstrap_addr: SocketAddr) -> Result<Rpc> {
     Ok(Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .add_bootstrap_node(bootstrap_addr)
             .bind("127.0.0.1:0")?,
     )

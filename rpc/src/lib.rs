@@ -360,6 +360,10 @@ pub struct RpcInner {
     /// Whether this node may settle on an id once it knows its address. False when the
     /// caller asked for a node that stays ephemeral, or pinned its id explicitly.
     may_settle: bool,
+    /// Whether strangers may be unable to reach this node. A firewalled node does not settle
+    /// on an id, so it stays ephemeral and out of other nodes' routing tables, where it would
+    /// only be a dead entry. See [`DhtConfig::firewalled`].
+    firewalled: bool,
     /// Kept so the routing table can be rebuilt when the id changes.
     kbucket_pending_timeout: Duration,
     /// Set when the node settles on an id before it has finished bootstrapping. Every node
@@ -513,6 +517,11 @@ impl Rpc {
         nodes.into_iter().map(|(_, addr)| Peer::new(addr)).collect()
     }
 
+    /// The nodes this node bootstraps from, as configured.
+    pub fn bootstrap_nodes(&self) -> Vec<SocketAddr> {
+        self.inner.lock().unwrap().bootstrap_nodes.clone()
+    }
+
     pub fn closer_nodes(&self, key: IdBytes) -> Vec<Peer> {
         self.inner.lock().unwrap().closer_nodes(key, K_VALUE.into())
     }
@@ -524,6 +533,24 @@ impl Rpc {
     /// lets replies back through the mapping our request opened.
     pub fn own_address(&self) -> Option<SocketAddrV4> {
         self.inner.lock().unwrap().nat.addr()
+    }
+
+    /// Whether strangers may be unable to reach this node. See [`DhtConfig::firewalled`].
+    pub fn is_firewalled(&self) -> bool {
+        self.inner.lock().unwrap().firewalled
+    }
+
+    /// Record that strangers can reach this node, which lets it settle on an id. There is no
+    /// way back, as in JS: a node never becomes firewalled again.
+    pub fn clear_firewalled(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.firewalled {
+            return;
+        }
+        inner.firewalled = false;
+        inner.maybe_settle_id();
+        // Settling starts a bootstrap round, which only moves when the node is polled.
+        inner.wakers.wake_all();
     }
 
     /// Tell the node the address other nodes reach it on, settling its id immediately.
@@ -856,11 +883,22 @@ pub struct DhtConfig {
     /// it: it is here so that one config describes the whole node, and so a test can put
     /// those sockets on the same simulated network as [`DhtConfig::socket`].
     pub socket_factory: SocketFactory,
+    /// Whether strangers may be unable to reach this node, JS's `firewalled` option. A
+    /// firewalled node stays ephemeral until [`Rpc::clear_firewalled`]. `rpc` cannot find
+    /// out on its own (it would need a socket that never sends), so hyperdht checks and
+    /// clears it. Defaults to `true`, as in JS; a node known to be reachable, such as a
+    /// bootstrap node or one on a test network, says so with [`DhtConfig::set_firewalled`].
+    pub firewalled: bool,
     /// Whether hyperdht checks, once bootstrapped, if strangers can reach this node, and so
     /// whether it may stop considering itself firewalled. `false` keeps it firewalled as
     /// assumed: a test can then take the holepunching path on loopback, where the check
     /// would pass. See [`DhtConfig::assume_firewalled`]. `rpc` never reads it.
     pub check_firewall: bool,
+    /// How long a firewalled node waits before checking again, in case its network changed
+    /// or the first check lost its packets. Later checks wait three times as long, and are
+    /// skipped while the node's external host stays the same. JS's `STABLE_TICKS` and
+    /// `MORE_STABLE_TICKS`: 20 and 60 minutes. `rpc` never reads it.
+    pub firewall_recheck_interval: Duration,
 }
 
 /// Makes a fresh socket each time it is asked. See [`DhtConfig::socket_factory`].
@@ -909,7 +947,9 @@ impl Default for DhtConfig {
             allow_default_bootstrap: true,
             io_config: Default::default(),
             socket_factory: Default::default(),
+            firewalled: true,
             check_firewall: true,
+            firewall_recheck_interval: Duration::from_secs(20 * 60),
         }
     }
 }
@@ -929,9 +969,13 @@ impl DhtConfig {
     ///
     /// A node's id is the hash of this address, so a node that nobody talks to first -
     /// a bootstrap node - can never learn it on its own and needs to be told. This is the
-    /// equivalent of the `_nat.add(host, port)` in JS dht-rpc's `DHT.bootstrapper`.
+    /// equivalent of the `_nat.add(host, port)` in JS dht-rpc's `DHT.bootstrapper`, and like
+    /// that bootstrapper's `firewalled: false`, the node is taken to be reachable on it: it
+    /// is not firewalled, and settles on its id at once. [`Rpc::set_address`] only records
+    /// the address.
     pub fn set_address(mut self, addr: SocketAddrV4) -> Self {
         self.address = Some(addr);
+        self.firewalled = false;
         self
     }
     pub fn empty_bootstrap_nodes(mut self) -> Self {
@@ -965,6 +1009,11 @@ impl DhtConfig {
     /// Set `ephemeral` value. When `true` this node won't expose its `id` to remote peer, so other peers do not add us to the peer list.
     pub fn set_ephemeral(mut self, ephemeral: bool) -> Self {
         self.io_config.ephemeral = ephemeral;
+        self
+    }
+    /// Say whether strangers may be unable to reach this node. See [`DhtConfig::firewalled`].
+    pub fn set_firewalled(mut self, firewalled: bool) -> Self {
+        self.firewalled = firewalled;
         self
     }
     /// Never check whether this node is reachable, so it stays firewalled and its connections
@@ -1137,7 +1186,7 @@ impl RpcInner {
     }
 
     fn maybe_settle_id(&mut self) {
-        if !self.may_settle {
+        if !self.may_settle || self.firewalled {
             return;
         }
         let Some(addr) = self.nat.addr() else {
@@ -1236,6 +1285,7 @@ impl RpcInner {
             fan_out: None,
             nat: NatSampler::default(),
             may_settle: !stays_ephemeral && !pinned_id,
+            firewalled: config.firewalled,
             kbucket_pending_timeout: config.kbucket_pending_timeout,
             resettle_bootstrap: false,
             bootstrap_query: None,

@@ -65,7 +65,7 @@ async fn a_node_behind_a_nat_settles_on_its_external_address() -> Result<()> {
     tokio::select! {
         _ = drive(bootstrap.clone()) => unreachable!("a node's event loop never finishes"),
         result = async {
-            let mut config = DhtConfig::default().add_bootstrap_node(bootstrap_addr);
+            let mut config = DhtConfig::default().set_firewalled(false).add_bootstrap_node(bootstrap_addr);
             config.socket = Some(socket_on(net.bind_behind(nat, internal)?));
             let node = Rpc::with_config(config).await?;
             node.bootstrap().await?;
@@ -135,6 +135,40 @@ async fn a_settled_node_lands_in_the_routing_table_of_a_node_it_meets() -> Resul
     Ok(())
 }
 
+/// A node strangers may not reach would only be a dead entry in other nodes' routing tables,
+/// so it stays ephemeral until something (hyperdht's firewall check) says it is reachable.
+#[tokio::test]
+async fn a_firewalled_node_settles_only_once_it_is_known_to_be_reachable() -> Result<()> {
+    let bootstrap = bootstrapper().await?;
+    let bootstrap_addr = bootstrap.local_addr()?;
+
+    tokio::select! {
+        _ = drive(bootstrap.clone()) => unreachable!("a node's event loop never finishes"),
+        result = async {
+            let node = Rpc::with_config(
+                DhtConfig::default()
+                    .add_bootstrap_node(bootstrap_addr)
+                    .bind("127.0.0.1:0")?,
+            )
+            .await?;
+            assert!(node.is_firewalled(), "assumed until said otherwise, as in JS");
+            node.bootstrap().await?;
+            assert_eq!(
+                node.own_address(),
+                Some(v4(node.local_addr()?)),
+                "precondition: the node has learned its address"
+            );
+            assert!(node.is_ephemeral(), "a firewalled node took up an id");
+
+            node.clear_firewalled();
+            assert!(!node.is_ephemeral(), "a node known to be reachable should settle");
+            assert_eq!(node.id(), id_from_address(v4(node.local_addr()?)));
+            Ok::<_, Box<dyn std::error::Error>>(())
+        } => result?,
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_node_asked_to_stay_ephemeral_never_settles() -> Result<()> {
     let bootstrap = bootstrapper().await?;
@@ -144,7 +178,7 @@ async fn a_node_asked_to_stay_ephemeral_never_settles() -> Result<()> {
         _ = drive(bootstrap.clone()) => unreachable!("a node's event loop never finishes"),
         result = async {
             let node = Rpc::with_config(
-                DhtConfig::default()
+                DhtConfig::default().set_firewalled(false)
                     .add_bootstrap_node(bootstrap_addr)
                     .set_ephemeral(true)
                     .bind("127.0.0.1:0")?,
@@ -176,7 +210,7 @@ async fn an_id_pinned_by_the_caller_is_left_alone() -> Result<()> {
     tokio::select! {
         _ = drive(bootstrap.clone()) => unreachable!("a node's event loop never finishes"),
         result = async {
-            let mut config = DhtConfig::default()
+            let mut config = DhtConfig::default().set_firewalled(false)
                 .add_bootstrap_node(bootstrap_addr)
                 .bind("127.0.0.1:0")?;
             config.local_id = Some(pinned);
@@ -220,6 +254,7 @@ async fn bootstrapping_a_node_that_is_already_bootstrapped_returns() -> Result<(
 async fn bootstrapper() -> Result<Rpc> {
     let rpc = Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .empty_bootstrap_nodes()
             .bind("127.0.0.1:0")?,
     )
@@ -238,6 +273,7 @@ async fn bootstrapper() -> Result<Rpc> {
 async fn joined_node(bootstrap_addr: SocketAddr) -> Result<Rpc> {
     let rpc = Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .add_bootstrap_node(bootstrap_addr)
             .bind("127.0.0.1:0")?,
     )

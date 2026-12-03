@@ -20,7 +20,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use dht_rpc::{OutRequestBuilder, Rpc, RpcDhtRequestFuture, commands};
+use dht_rpc::{OutRequestBuilder, Peer, Rpc, RpcDhtRequestFuture, commands};
 use futures::{Stream, stream::FuturesUnordered};
 
 use crate::socket_pool::{SocketPool, SocketRef};
@@ -53,11 +53,22 @@ impl FirewallCheck {
             pings: FuturesUnordered::new(),
             got_through: 0,
         };
-        let nodes: Vec<_> = rpc
+        let mut nodes: Vec<_> = rpc
             .nodes_by_recency()
             .into_iter()
             .take(NODES_TO_ASK)
             .collect();
+        // JS tops a short list up with the bootstrap nodes. A node that has just lost touch
+        // with its few nodes, perhaps on the same lost packets that failed an earlier check,
+        // would otherwise have nobody to ask. Unlike JS, skip any already on the list: JS
+        // would ask such a node twice and count both replies.
+        if nodes.len() < NODES_TO_ASK {
+            for address in rpc.bootstrap_nodes() {
+                if !nodes.iter().any(|node| node.addr == address) {
+                    nodes.push(Peer::new(address));
+                }
+            }
+        }
         if nodes.is_empty() {
             return check;
         }
@@ -248,7 +259,9 @@ mod test {
         config.socket = Some(on(net.bind(bootstrap_addr)?));
         let mut public = vec![Rpc::with_config(config).await?];
         for i in 1..PUBLIC_NODES {
-            let mut config = DhtConfig::default().add_bootstrap_node(bootstrap_addr);
+            let mut config = DhtConfig::default()
+                .set_firewalled(false)
+                .add_bootstrap_node(bootstrap_addr);
             config.socket = Some(on(net.bind(public_addr(i))?));
             public.push(Rpc::with_config(config).await?);
         }

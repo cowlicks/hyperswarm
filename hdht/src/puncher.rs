@@ -288,7 +288,9 @@ mod test {
         config.socket = Some(on(net.bind(bootstrap_addr)?));
         let mut public = vec![Rpc::with_config(config).await?];
         for i in 1..PUBLIC_NODES {
-            let mut config = DhtConfig::default().add_bootstrap_node(bootstrap_addr);
+            let mut config = DhtConfig::default()
+                .set_firewalled(false)
+                .add_bootstrap_node(bootstrap_addr);
             config.socket = Some(on(net.bind(public_addr(i))?));
             public.push(Rpc::with_config(config).await?);
         }

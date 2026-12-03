@@ -123,6 +123,7 @@ async fn time_an_unanswered_request(
 async fn bootstrapper() -> Result<Rpc> {
     let rpc = Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .empty_bootstrap_nodes()
             .bind("127.0.0.1:0")?,
     )
@@ -136,6 +137,7 @@ async fn bootstrapper() -> Result<Rpc> {
 async fn joined_node(bootstrap_addr: SocketAddr) -> Result<Rpc> {
     let rpc = Rpc::with_config(
         DhtConfig::default()
+            .set_firewalled(false)
             .add_bootstrap_node(bootstrap_addr)
             .bind("127.0.0.1:0")?,
     )

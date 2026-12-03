@@ -395,9 +395,13 @@ mod test {
         let mut public = Vec::new();
         for i in 0..PUBLIC_NODES {
             let mut config = if i == 0 {
-                DhtConfig::default().empty_bootstrap_nodes()
+                DhtConfig::default()
+                    .set_firewalled(false)
+                    .empty_bootstrap_nodes()
             } else {
-                DhtConfig::default().add_bootstrap_node(bootstrap_addr)
+                DhtConfig::default()
+                    .set_firewalled(false)
+                    .add_bootstrap_node(bootstrap_addr)
             };
             config.socket = Some(on(net.bind(public_addr(i))?));
             let mut node = Dht::with_config(config).await?;

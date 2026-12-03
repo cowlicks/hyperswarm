@@ -141,7 +141,7 @@ mod test {
         },
     };
 
-    use dht_rpc::{DhtConfig, MessageDataStream, SocketFactory, id_from_address};
+    use dht_rpc::{DhtConfig, MessageDataStream, SocketFactory};
     use futures::StreamExt;
     use tapnat::{NatConfig, Network};
     use udx::UdxSocket;
@@ -175,7 +175,7 @@ mod test {
             outcome.pooled_external_addr, outcome.main_external_addr,
             "precondition: the NAT gives the pooled socket a mapping of its own"
         );
-        outcome.assert_node_id_untouched()
+        outcome.assert_own_address_untouched()
     }
 
     /// Behind a NAT that picks a fresh port per destination, every node reports a different
@@ -190,7 +190,7 @@ mod test {
             [SocketAddrV4::new(NAT_EXTERNAL_IP.parse()?, 0)],
             "a random NAT should advertise its host with no port"
         );
-        outcome.assert_node_id_untouched()
+        outcome.assert_own_address_untouched()
     }
 
     struct Outcome {
@@ -201,13 +201,17 @@ mod test {
     }
 
     impl Outcome {
-        /// Sampling ran on the pooled socket, and none of it reached the node's own identity:
-        /// that is still the hash of the main socket's external address.
-        fn assert_node_id_untouched(&self) -> Result<()> {
-            assert_eq!(
-                self.node.id(),
-                id_from_address(self.main_external_addr),
-                "sampling a pooled socket moved the node's id"
+        /// Sampling ran on the pooled socket, and none of it reached the node's idea of its own
+        /// address, which its id would be derived from: that is the main socket's, or nothing
+        /// behind a NAT that gives the main socket a different port per destination too.
+        fn assert_own_address_untouched(&self) -> Result<()> {
+            let own_address = self.node.own_address();
+            assert!(
+                own_address.is_none() || own_address == Some(self.main_external_addr),
+                "sampling a pooled socket moved the node's own address to {own_address:?}, \
+                 the main socket's is {}, the pooled one's {}",
+                self.main_external_addr,
+                self.pooled_external_addr,
             );
             Ok(())
         }
@@ -226,7 +230,9 @@ mod test {
         config.socket = Some(on(net.bind(bootstrap_addr)?));
         let mut public = vec![Rpc::with_config(config).await?];
         for i in 1..PUBLIC_NODES {
-            let mut config = DhtConfig::default().add_bootstrap_node(bootstrap_addr);
+            let mut config = DhtConfig::default()
+                .set_firewalled(false)
+                .add_bootstrap_node(bootstrap_addr);
             config.socket = Some(on(net.bind(public_addr(i))?));
             public.push(Rpc::with_config(config).await?);
         }
