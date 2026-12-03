@@ -937,7 +937,7 @@ mod test {
 
     fn new_io() -> IoHandler {
         let view = State::new(IdBytes::from(thirty_two_random_bytes())).view();
-        let message_stream = MessageDataStream::defualt_bind().unwrap();
+        let message_stream = MessageDataStream::default_bind().unwrap();
         IoHandler::new(view, message_stream, Default::default())
     }
     #[tokio::test]

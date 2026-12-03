@@ -130,7 +130,7 @@ async fn detaching_fails_requests_still_in_flight() -> Result<()> {
         result = async {
             let node = joined_node(bootstrap_addr).await?;
             let socket = node.attach_socket(UdxSocket::bind("127.0.0.1:0")?);
-            let mut silent = MessageDataStream::defualt_bind()?;
+            let mut silent = MessageDataStream::default_bind()?;
 
             let mut request = std::pin::pin!(node.request_from_builder(
                 OutRequestBuilder::new(Peer::new(silent.local_addr()?), commands::PING)
@@ -221,7 +221,7 @@ async fn a_holepunch_on_the_main_socket_is_ignored() -> Result<()> {
     let mut node = bootstrapper().await?;
     let node_addr = node.local_addr()?;
 
-    let mut sender = MessageDataStream::defualt_bind()?;
+    let mut sender = MessageDataStream::default_bind()?;
     sender.socket().send(node_addr, &[0]);
     let marker = RequestMsgData {
         tid: 1,
@@ -332,7 +332,7 @@ async fn ping(
 
 /// Send a ping from `socket` to a bare listener, and report the id it carried.
 async fn id_sent_from(node: &Rpc, socket: SocketId) -> Result<Option<[u8; 32]>> {
-    let mut listener = MessageDataStream::defualt_bind()?;
+    let mut listener = MessageDataStream::default_bind()?;
     let request = node.request_from_builder(
         OutRequestBuilder::new(Peer::new(listener.local_addr()?), commands::PING).socket(socket),
     );

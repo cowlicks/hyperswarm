@@ -708,9 +708,15 @@ async fn rsrsrs_relay_connection_flow() -> Result<()> {
     let bs_addr = tn.get_node_i_address(1).await?;
 
     // Setup server node - listens on a keypair
-    let mut server = Dht::with_config(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
-    let mut relay = Dht::with_config(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
-    let client = Dht::with_config(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
+    // Bound to loopback, so each `local_addr` is an address the others can use.
+    let on_loopback = || {
+        DhtConfig::default()
+            .add_bootstrap_node(bs_addr)
+            .bind("127.0.0.1:0")
+    };
+    let mut server = Dht::with_config(on_loopback()?).await?;
+    let mut relay = Dht::with_config(on_loopback()?).await?;
+    let client = Dht::with_config(on_loopback()?).await?;
 
     server.bootstrap().await?;
     relay.bootstrap().await?;
@@ -816,8 +822,14 @@ async fn rsrsjs_relay_connection_flow() -> Result<()> {
     let mut tn = Testnet::new().await?;
     let bs_addr = tn.get_node_i_address(1).await?;
 
-    let mut relay = Dht::with_config(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
-    let client = Dht::with_config(DhtConfig::default().add_bootstrap_node(bs_addr)).await?;
+    // Bound to loopback, so each `local_addr` is an address the others can use.
+    let on_loopback = || {
+        DhtConfig::default()
+            .add_bootstrap_node(bs_addr)
+            .bind("127.0.0.1:0")
+    };
+    let mut relay = Dht::with_config(on_loopback()?).await?;
+    let client = Dht::with_config(on_loopback()?).await?;
 
     let pub_key: [u8; 32] = tn
         .repl

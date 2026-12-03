@@ -29,8 +29,11 @@ impl MessageDataStream {
         let socket = UdxSocket::bind(addr)?;
         Ok(MessageDataStream::new(socket))
     }
-    pub fn defualt_bind() -> Result<Self> {
-        Ok(MessageDataStream::new(UdxSocket::bind("127.0.0.1:0")?))
+    /// Every interface, on a port the OS picks, as JS dht-rpc binds. A socket bound to
+    /// loopback cannot send off the machine at all (Linux refuses with `EINVAL`), so a node on
+    /// one could reach nothing but local nodes.
+    pub fn default_bind() -> Result<Self> {
+        Ok(MessageDataStream::new(UdxSocket::bind("0.0.0.0:0")?))
     }
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.socket.local_addr()?)
@@ -133,8 +136,8 @@ mod test {
     use super::*;
     #[tokio::test]
     async fn bar() -> Result<()> {
-        let mut one = MessageDataStream::defualt_bind()?;
-        let mut two = MessageDataStream::defualt_bind()?;
+        let mut one = MessageDataStream::default_bind()?;
+        let mut two = MessageDataStream::default_bind()?;
         let expected = MsgData::Reply(ReplyMsgData {
             tid: 0,
             to: Peer {

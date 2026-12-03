@@ -44,10 +44,12 @@ async fn replicate_with_hypercore() -> Result<()> {
         .await
         .unwrap();
 
+    // Bound to loopback, so its `local_addr` is an address the swarms can use.
     let mut bs = Dht::with_config(
         DhtConfig::default()
             .empty_bootstrap_nodes()
-            .set_address("127.0.0.1:0".parse().unwrap()),
+            .set_address("127.0.0.1:0".parse().unwrap())
+            .bind("127.0.0.1:0")?,
     )
     .await?;
     let bs_addr = bs.local_addr()?;
@@ -166,7 +168,8 @@ async fn peers_connect_and_exchange_messages() -> Result<()> {
         DhtConfig::default()
             .empty_bootstrap_nodes()
             .set_address("127.0.0.1:0".parse().unwrap())
-            .add_bootstrap_node(bs_addr),
+            .add_bootstrap_node(bs_addr)
+            .bind("127.0.0.1:0")?,
     )
     .await?;
     swarm_a.bootstrap().await?;

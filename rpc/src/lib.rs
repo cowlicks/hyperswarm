@@ -1261,7 +1261,7 @@ impl RpcInner {
         let socket = config
             .socket
             .map(Result::Ok)
-            .unwrap_or_else(MessageDataStream::defualt_bind)?;
+            .unwrap_or_else(MessageDataStream::default_bind)?;
 
         let stays_ephemeral = config.io_config.ephemeral;
         let mut io_config = config.io_config;
