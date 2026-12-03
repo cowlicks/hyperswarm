@@ -17,13 +17,11 @@
 //! JS runs the probe as a background loop that sleeps between rounds. Here it is a state
 //! machine its owner polls, with the next round as a timer it checks rather than a sleep it
 //! awaits, so nothing runs unless something is waiting on it.
-// Nothing punches until the server and client sides land. `allow` rather than `expect`
-// because the tests below use it under `--all-targets`, which a plain lib build does not.
-#![allow(dead_code)]
 
 use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -32,7 +30,10 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, warn};
 
-use crate::socket_pool::{SocketPool, SocketRef};
+use crate::{
+    cenc::Firewall,
+    socket_pool::{SocketPool, SocketRef},
+};
 
 /// How many sockets the random side punches from, its own included. JS's `BIRTHDAY_SOCKETS`:
 /// about the square root of the 64536 ports the other side guesses among, which is where the
@@ -59,6 +60,10 @@ pub struct PunchTiming {
     /// How long the random side waits after opening its birthday sockets before it starts
     /// keeping them alive. JS's 100 ms, to let the burst settle.
     pub birthday_pause: Duration,
+    /// The least time between the end of one random punch and the start of the next. JS's
+    /// `randomPunchInterval`, 20 s: each sends hundreds of datagrams from hundreds of
+    /// sockets, which costs, and looks like a port scan.
+    pub random_punch_interval: Duration,
 }
 
 impl Default for PunchTiming {
@@ -69,8 +74,71 @@ impl Default for PunchTiming {
             random_interval: Duration::from_millis(20),
             random_tries: 1750,
             birthday_pause: Duration::from_millis(100),
+            random_punch_interval: Duration::from_secs(20),
         }
     }
+}
+
+/// How many random punches a node runs at once. JS's `_randomPunchLimit`, "set to one for
+/// extra safety for now".
+const RANDOM_PUNCH_LIMIT: usize = 1;
+
+/// The node's random punches, client and server alike, so they stay within
+/// [`RANDOM_PUNCH_LIMIT`] and [`PunchTiming::random_punch_interval`]. JS's `_randomPunches`
+/// and `_lastRandomPunch` on the DHT. Cheap to clone; clones share the count.
+#[derive(Clone)]
+pub struct RandomPunches(Arc<Mutex<RandomPunchCount>>);
+
+struct RandomPunchCount {
+    running: usize,
+    last_ended: Option<Instant>,
+    interval: Duration,
+}
+
+impl RandomPunches {
+    pub fn new(interval: Duration) -> Self {
+        Self(Arc::new(Mutex::new(RandomPunchCount {
+            running: 0,
+            last_ended: None,
+            interval,
+        })))
+    }
+
+    /// Commit to a random punch, unless that would exceed the limit or come too soon after
+    /// the last one. The punch counts until the permit is dropped.
+    pub fn try_begin(&self) -> Option<RandomPunchPermit> {
+        let mut count = self.0.lock().unwrap();
+        let too_soon = count
+            .last_ended
+            .is_some_and(|ended| ended.elapsed() < count.interval);
+        if count.running >= RANDOM_PUNCH_LIMIT || too_soon {
+            debug!(
+                running = count.running,
+                too_soon, "puncher: a random punch would have to wait"
+            );
+            return None;
+        }
+        count.running += 1;
+        Some(RandomPunchPermit(self.clone()))
+    }
+}
+
+/// One random punch, counted until dropped. JS's `_incrementRandomized` and
+/// `_decrementRandomized`, which also start the interval when the punch ends.
+pub struct RandomPunchPermit(RandomPunches);
+
+impl Drop for RandomPunchPermit {
+    fn drop(&mut self) {
+        let mut count = (self.0).0.lock().unwrap();
+        count.running -= 1;
+        count.last_ended = Some(Instant::now());
+    }
+}
+
+/// Whether punching between these NATs takes the birthday paradox, and so a
+/// [`RandomPunchPermit`]: either is random.
+pub fn is_random_punch(local: Firewall, remote: Firewall) -> bool {
+    local == Firewall::Random || remote == Firewall::Random
 }
 
 /// An address the other side's NAT analysis says to aim at.
@@ -152,6 +220,7 @@ impl Puncher {
     }
 
     /// Guess ports from a fixed sequence, so that a test replays.
+    #[cfg(test)]
     pub fn seed_port_guesses(&mut self, seed: u64) {
         self.port_guesser = StdRng::seed_from_u64(seed);
     }
@@ -173,6 +242,7 @@ impl Puncher {
         self.remote_addresses = remote_addresses;
     }
 
+    #[cfg(test)]
     pub fn remote_addresses(&self) -> &[RemoteAddress] {
         &self.remote_addresses
     }
@@ -192,6 +262,41 @@ impl Puncher {
     /// A low-TTL punch at `addr`, which only opens our own mapping.
     pub fn open_session(&self, addr: SocketAddr) {
         self.socket.send_holepunch(addr, true);
+    }
+
+    /// Pick the strategy for our NAT and theirs, and start it. `false` when there is none:
+    /// both random, a NAT still unknown, nothing to aim at, or, with one random, no verified
+    /// address to aim at. JS's `_punch`.
+    ///
+    /// A random punch also needs a [`RandomPunchPermit`]; that is the caller's to hold.
+    pub fn punch(&mut self, local: Firewall, remote: Firewall, pool: &SocketPool) -> bool {
+        if self.remote_addresses.is_empty() {
+            return false;
+        }
+        if local.is_predictable() && remote.is_predictable() {
+            self.start_consistent_probe();
+            return true;
+        }
+        let Some(verified) = self.remote_addresses.iter().find(|remote| remote.verified) else {
+            debug!(
+                ?local,
+                ?remote,
+                "puncher: a random NAT, and no verified address to aim at"
+            );
+            return false;
+        };
+        let verified = verified.addr;
+        match (local, remote) {
+            (local, Firewall::Random) if local.is_predictable() => {
+                self.start_random_probes(verified.ip());
+                true
+            }
+            (Firewall::Random, remote) if remote.is_predictable() => {
+                self.start_birthday(pool, verified);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Start probing the remote addresses, if not already. JS's `_consistentProbe`.
@@ -268,10 +373,6 @@ impl Puncher {
 
     pub fn is_probing(&self) -> bool {
         self.sending.is_some()
-    }
-
-    pub fn reached(&self) -> Option<SocketAddr> {
-        self.reached
     }
 
     /// Answer punches and send as sends fall due.
@@ -420,7 +521,7 @@ mod test {
     use udx::UdxSocket;
 
     use super::*;
-    use crate::{cenc::Firewall, nat_sampler::NatSampler, socket_pool::SocketPool};
+    use crate::{nat_sampler::NatSampler, socket_pool::SocketPool};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -582,6 +683,30 @@ mod test {
                 })
             } => result,
         }
+    }
+
+    /// One random punch at a time, and none until the interval has passed since the last
+    /// ended. JS's `_randomPunchLimit` and `randomPunchInterval`.
+    #[tokio::test]
+    async fn random_punches_go_one_at_a_time_and_are_spaced_out() {
+        let interval = Duration::from_millis(200);
+        let random_punches = RandomPunches::new(interval);
+        assert!(
+            random_punches.try_begin().is_some(),
+            "the first may start at once"
+        );
+        tokio::time::sleep(interval).await;
+        let running = random_punches
+            .try_begin()
+            .expect("the last one ended long enough ago");
+        assert!(random_punches.try_begin().is_none(), "one is running");
+        drop(running);
+        assert!(random_punches.try_begin().is_none(), "one only just ended");
+        tokio::time::sleep(interval).await;
+        assert!(
+            random_punches.try_begin().is_some(),
+            "the interval has passed"
+        );
     }
 
     struct Outcome {

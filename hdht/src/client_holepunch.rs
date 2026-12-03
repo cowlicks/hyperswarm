@@ -2,7 +2,7 @@
 //! server on where to aim, then the punch itself.
 //!
 //! Port of the punching half of `js/hyperdht/lib/connect.js`: `holepunch`, `probeRound`,
-//! `roundPunch` and `updateHolepunch`, for the Consistent + Consistent case. JS runs these as
+//! `roundPunch` and `updateHolepunch`. JS runs these as
 //! an `async` function hung off the connect call; here they are an `async` block the
 //! handshake future awaits, so they make progress exactly while the caller waits on
 //! `connect()`, and nothing runs in the background.
@@ -22,9 +22,9 @@ use crate::{
     commands,
     nat::Nat,
     nat_sampler::NatSampler,
-    puncher::{PunchTiming, Puncher, RemoteAddress, Role},
+    puncher::{PunchTiming, Puncher, RandomPunches, RemoteAddress, Role, is_random_punch},
     secure_payload::SecurePayload,
-    socket_pool::SocketRef,
+    socket_pool::{SocketPool, SocketRef},
 };
 
 /// Everything the rounds need, gathered when the server's handshake reply says to punch.
@@ -44,6 +44,10 @@ pub(crate) struct ClientHolepunch {
     /// Whether our node is firewalled, for the NAT analysis.
     pub firewalled: bool,
     pub timing: PunchTiming,
+    /// For the birthday sockets, if our NAT turns out random.
+    pub pool: SocketPool,
+    /// The node's random punches, which this one has to fit in with.
+    pub random_punches: RandomPunches,
 }
 
 /// What the server last told us, and what came with it.
@@ -63,9 +67,10 @@ struct Rounds {
 }
 
 impl ClientHolepunch {
-    /// Run the rounds and the punch. Resolves to where the server's punch came from: where
-    /// to connect the stream.
-    pub async fn run(self) -> Result<SocketAddr> {
+    /// Run the rounds and the punch. Resolves to the socket the server's punch came in on and
+    /// where it came from: where to connect the stream, and from which socket. Our own
+    /// socket, unless we punched from birthday sockets and one of those was reached.
+    pub async fn run(self) -> Result<(SocketRef, SocketAddr)> {
         let puncher = Puncher::new(self.socket.clone(), Role::Initiator, self.timing);
         // JS starts sampling as it starts the probe round and waits on it before deciding
         // anything; sampling first sends the probe round a real analysis.
@@ -92,13 +97,15 @@ impl ClientHolepunch {
 }
 
 impl Rounds {
-    async fn punch(&mut self, server_relay: RelayInfo) -> Result<SocketAddr> {
+    async fn punch(&mut self, server_relay: RelayInfo) -> Result<(SocketRef, SocketAddr)> {
         let mut server_address = self.hp.server_address;
 
         let (token, probe_server_address) = self.probe_round(server_address, server_relay).await?;
         // The same relay carried the server's answer, so it saw the server's puncher socket:
-        // aim there. JS's "shaves off a roundtrip" shortcut.
+        // aim there. JS's "shaves off a roundtrip" shortcut. Not at a random server, whose
+        // puncher socket the relay saw from a port nobody else will.
         if server_relay.relay_address == self.hp.client_relay
+            && self.remote_firewall != Firewall::Random
             && let Some(probe_server_address) = probe_server_address
             && probe_server_address != server_address
         {
@@ -107,12 +114,19 @@ impl Rounds {
         }
 
         self.analysis.freeze();
-        if self.remote_firewall == Firewall::Random || self.analysis.firewall() == Firewall::Random
-        {
-            return Err(Error::HolepunchFailed(
-                "a random NAT on either side needs slices F or G".into(),
-            ));
-        }
+        // Held until the punch ends, either way. JS would wait its turn and punch through the
+        // server's relay later, but only with a blind relay to fall back on (`relayToken`),
+        // which Rust does not have yet; without one, JS gives up too.
+        let _random_punch = if is_random_punch(self.analysis.firewall(), self.remote_firewall) {
+            Some(self.hp.random_punches.try_begin().ok_or_else(|| {
+                Error::HolepunchFailed(
+                    "HOLEPUNCH_ABORTED: another random punch is running, or ended too recently"
+                        .into(),
+                )
+            })?)
+        } else {
+            None
+        };
 
         let our_token = self.hp.payload.token(*server_address.ip());
         let punch = self
@@ -130,20 +144,25 @@ impl Rounds {
         .await?;
 
         if !self.remote_punching {
-            return Err(Error::HolepunchFailed("the server is not punching".into()));
+            return Err(Error::HolepunchFailed(
+                "REMOTE_NOT_HOLEPUNCHING: the server is not punching".into(),
+            ));
         }
-        if !self.analysis.firewall().is_predictable()
-            || !self.remote_firewall.is_predictable()
-            || self.puncher.remote_addresses().is_empty()
-        {
-            return Err(Error::HolepunchFailed("the server is not punchable".into()));
+        if !self.puncher.punch(
+            self.analysis.firewall(),
+            self.remote_firewall,
+            &self.hp.pool,
+        ) {
+            return Err(Error::HolepunchFailed(
+                "REMOTE_NOT_HOLEPUNCHABLE: no strategy for these NATs".into(),
+            ));
         }
-        self.puncher.start_consistent_probe();
         let reached = std::future::poll_fn(|cx| self.puncher.poll_next(cx))
             .await
             .ok_or_else(|| Error::HolepunchFailed("no punch got through".into()))?;
-        info!(%reached, "client puncher: through to the server");
-        Ok(reached)
+        let socket = self.puncher.socket().clone();
+        info!(%reached, socket = ?socket.local_addr().ok(), "client puncher: through to the server");
+        Ok((socket, reached))
     }
 
     /// JS's `probeRound`: tell the server about our NAT, learn about its, and pick up its
@@ -350,7 +369,7 @@ mod test {
     use tapnat::{NatConfig, NatId, Network};
     use udx::UdxSocket;
 
-    use crate::{Keypair, adht::Dht};
+    use crate::{Keypair, adht::Dht, puncher::PunchTiming};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -364,13 +383,87 @@ mod test {
     /// rather than hanging.
     #[tokio::test]
     async fn two_peers_behind_symmetric_nats_fail_to_connect() -> Result<()> {
-        let (_public, server, client) = natted_pair(NatConfig::symmetric()).await?;
+        let (_public, server, client) =
+            natted_pair(NatConfig::symmetric(), NatConfig::symmetric()).await?;
+        let outcome = try_to_connect(&server, &client).await?;
+        assert!(
+            outcome.is_err(),
+            "connected through two symmetric NATs: {outcome:?}"
+        );
+        Ok(())
+    }
+
+    /// A client behind a NAT that picks a new port per destination, a server behind one that
+    /// keeps its port: the client opens birthday sockets, the server guesses ports, and they
+    /// talk directly.
+    #[tokio::test]
+    async fn a_client_behind_a_symmetric_nat_reaches_a_server_behind_a_cone() -> Result<()> {
+        let (_public, server, client) =
+            natted_pair(NatConfig::port_restricted_cone(), NatConfig::symmetric()).await?;
+        connect_and_talk(&server, &client).await
+    }
+
+    /// The other way round: the server opens birthday sockets and the client guesses.
+    #[tokio::test]
+    async fn a_client_behind_a_cone_reaches_a_server_behind_a_symmetric_nat() -> Result<()> {
+        let (_public, server, client) =
+            natted_pair(NatConfig::symmetric(), NatConfig::port_restricted_cone()).await?;
+        connect_and_talk(&server, &client).await
+    }
+
+    /// A node runs one random punch at a time. A client already running one gives up on the
+    /// next rather than waiting, as JS's does without a blind relay to wait on.
+    #[tokio::test]
+    async fn a_client_busy_with_a_random_punch_gives_up_on_another() -> Result<()> {
+        let (_public, server, client) =
+            natted_pair(NatConfig::port_restricted_cone(), NatConfig::symmetric()).await?;
+        let _busy = client
+            .random_punches()
+            .try_begin()
+            .expect("nothing else is punching");
+        let outcome = try_to_connect(&server, &client).await?;
+        let Err(crate::Error::HolepunchFailed(reason)) = outcome else {
+            panic!("expected the punch to be refused: {outcome:?}");
+        };
+        assert!(reason.contains("HOLEPUNCH_ABORTED"), "{reason}");
+        Ok(())
+    }
+
+    /// The same on the server: busy with another random punch, it turns the client away.
+    #[tokio::test]
+    async fn a_server_busy_with_a_random_punch_turns_the_client_away() -> Result<()> {
+        let (_public, server, client) =
+            natted_pair(NatConfig::port_restricted_cone(), NatConfig::symmetric()).await?;
+        let _busy = server
+            .random_punches()
+            .try_begin()
+            .expect("nothing else is punching");
+        let outcome = try_to_connect(&server, &client).await?;
+        let Err(crate::Error::HolepunchFailed(reason)) = outcome else {
+            panic!("expected the server to refuse: {outcome:?}");
+        };
+        assert!(
+            reason.contains(&format!(
+                "error {}",
+                crate::cenc::holepunch_error::TRY_LATER
+            )),
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    /// The client connects to a server listening on a fresh key, with the server's listener
+    /// driven meanwhile. Times out rather than hanging.
+    async fn try_to_connect(
+        server: &Dht,
+        client: &Dht,
+    ) -> Result<crate::Result<crate::Connection>> {
         let server_keypair = Keypair::default();
         let mut listener = server.listen(server_keypair.clone());
         wait_for_relays(&mut listener).await?;
 
         let connect = client.connect(server_keypair.public.clone(), None);
-        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+        Ok(tokio::time::timeout(Duration::from_secs(30), async {
             let mut connect = std::pin::pin!(connect);
             loop {
                 tokio::select! {
@@ -379,17 +472,31 @@ mod test {
                 }
             }
         })
-        .await?;
-        assert!(
-            outcome.is_err(),
-            "connected through two symmetric NATs: {outcome:?}"
-        );
-        Ok(())
+        .await?)
+    }
+
+    /// Fast enough for a test, and with ample guesses for a random punch: 5000 instead of
+    /// JS's 1750 makes a miss about one in a billion rather than one in a thousand, since
+    /// these guesses are not seeded. No spacing between random punches: `connect` tries every
+    /// peer the lookup finds, and the spacing would turn away all but the first, hiding why
+    /// the first failed. The spacing has tests of its own in `puncher`.
+    fn fast() -> PunchTiming {
+        PunchTiming {
+            random_interval: Duration::from_millis(1),
+            random_tries: 5000,
+            birthday_pause: Duration::from_millis(5),
+            random_punch_interval: Duration::ZERO,
+            ..PunchTiming::default()
+        }
     }
 
     /// A public network of [`PUBLIC_NODES`] hyperdht nodes, and a server and a client, each
-    /// behind a NAT of its own configured as `nat_config`, all bootstrapped and driven.
-    async fn natted_pair(nat_config: NatConfig) -> Result<(Vec<Dht>, Dht, Dht)> {
+    /// behind a NAT of its own configured as given, all bootstrapped and driven, punching on
+    /// [`fast`] timing.
+    async fn natted_pair(
+        server_nat_config: NatConfig,
+        client_nat_config: NatConfig,
+    ) -> Result<(Vec<Dht>, Dht, Dht)> {
         let net = Network::new();
         let bootstrap_addr = public_addr(0);
         let mut public = Vec::new();
@@ -412,10 +519,12 @@ mod test {
             node.drive();
             public.push(node);
         }
-        let server_nat = net.add_nat("203.0.113.1".parse()?, nat_config, 1);
-        let client_nat = net.add_nat("203.0.113.2".parse()?, nat_config, 2);
+        let server_nat = net.add_nat("203.0.113.1".parse()?, server_nat_config, 1);
+        let client_nat = net.add_nat("203.0.113.2".parse()?, client_nat_config, 2);
         let mut server = natted_dht(&net, server_nat, bootstrap_addr).await?;
         let mut client = natted_dht(&net, client_nat, bootstrap_addr).await?;
+        server.set_punch_timing(fast());
+        client.set_punch_timing(fast());
         server.bootstrap().await?;
         client.bootstrap().await?;
         server.drive();
@@ -438,7 +547,17 @@ mod test {
 
     #[tokio::test]
     async fn two_peers_behind_port_restricted_cones_connect() -> Result<()> {
-        let (_public, server, client) = natted_pair(NatConfig::port_restricted_cone()).await?;
+        let (_public, server, client) = natted_pair(
+            NatConfig::port_restricted_cone(),
+            NatConfig::port_restricted_cone(),
+        )
+        .await?;
+        connect_and_talk(&server, &client).await
+    }
+
+    /// The client connects to a server listening on a fresh key, and the two exchange a
+    /// message each way.
+    async fn connect_and_talk(server: &Dht, client: &Dht) -> Result<()> {
         let server_keypair = Keypair::default();
         let mut listener = server.listen(server_keypair.clone());
         wait_for_relays(&mut listener).await?;

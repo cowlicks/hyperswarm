@@ -45,7 +45,7 @@ use crate::{
     nat_sampler::NatSampler,
     next_router::{StreamIdMaker, connection::Connection},
     persistent::{MAX_RECORDS_PER_TOPIC, PeerRecordCache, PeerRouter, RouterEntry},
-    puncher::{PunchTiming, Puncher, Role},
+    puncher::{PunchTiming, Puncher, RandomPunches, Role},
     request_announce_or_unannounce_value,
     secure_payload::{SecurePayload, holepunch_secret},
     server_holepunch::{HolepunchRound, PendingHolepunch},
@@ -80,6 +80,8 @@ pub struct ConnectFuture {
     /// Our identity in the handshake. `None` uses a fresh key.
     local_keypair: Option<Keypair>,
     pending_handshake: Option<PeerHandshake>,
+    /// Why the latest handshake failed, to report if no peer works out.
+    last_handshake_error: Option<Error>,
 }
 
 impl Future for ConnectFuture {
@@ -91,8 +93,10 @@ impl Future for ConnectFuture {
             if let Some(ref mut handshake) = self.pending_handshake {
                 match Pin::new(handshake).poll(cx) {
                     Poll::Ready(Ok(conn)) => return Poll::Ready(Ok(conn)),
-                    Poll::Ready(Err(_)) => {
+                    Poll::Ready(Err(error)) => {
+                        debug!(%error, "connect: a handshake failed, trying the next peer");
                         self.pending_handshake = None;
+                        self.last_handshake_error = Some(error);
                     }
                     Poll::Pending => return Poll::Pending,
                 }
@@ -126,8 +130,13 @@ impl Future for ConnectFuture {
                     // No peer info or error, continue to next
                 }
                 Poll::Ready(None) => {
-                    // Query exhausted, no connection made
-                    return Poll::Ready(Err(Error::ConnectionFailed));
+                    // Query exhausted, no connection made: say why the last try failed, if
+                    // there was one.
+                    let error = self
+                        .last_handshake_error
+                        .take()
+                        .unwrap_or(Error::ConnectionFailed);
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -161,6 +170,18 @@ impl Dht {
     /// and handshakes say `Open` only once it is `false`. JS's `dht.firewalled`.
     pub fn firewalled(&self) -> bool {
         self.inner.read().unwrap().rpc.is_firewalled()
+    }
+    /// Punch on `timing` rather than JS's, so a test does not wait out real intervals.
+    #[cfg(test)]
+    pub(crate) fn set_punch_timing(&self, timing: PunchTiming) {
+        let mut inner = self.inner.write().unwrap();
+        inner.punch_timing = timing;
+        inner.random_punches = RandomPunches::new(timing.random_punch_interval);
+    }
+    /// The node's random punches, for a test to occupy.
+    #[cfg(test)]
+    pub(crate) fn random_punches(&self) -> RandomPunches {
+        self.inner.read().unwrap().random_punches.clone()
     }
     /// Connect to a peer by their public key.
     ///
@@ -393,6 +414,8 @@ pub struct DhtInner {
     /// The id the next handshake that offers a holepunch gets.
     next_holepunch_id: usize,
     punch_timing: PunchTiming,
+    /// Every random punch this node runs, as client or server.
+    random_punches: RandomPunches,
 }
 
 /// A key we accept connections on.
@@ -439,6 +462,7 @@ impl DhtInner {
             pending_holepunches: Default::default(),
             next_holepunch_id: 0,
             punch_timing: PunchTiming::default(),
+            random_punches: RandomPunches::new(PunchTiming::default().random_punch_interval),
         })
     }
 
@@ -1264,7 +1288,8 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             udx_remote_id,
             listener,
             Puncher::new(socket.clone(), Role::Responder, self.punch_timing),
-            self.socket_pool.main(),
+            self.socket_pool.clone(),
+            self.random_punches.clone(),
             NatSampler::new(self.rpc.clone(), socket, true),
             SecurePayload::new(holepunch_secret(&handshake_hash)),
             remote_firewall,
@@ -1304,6 +1329,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             pub_key,
             local_keypair,
             pending_handshake: None,
+            last_handshake_error: None,
         }
     }
 
@@ -1449,6 +1475,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             firewalled: self.rpc.is_firewalled(),
             reachable: firewall == Firewall::Open,
             punch_timing: self.punch_timing,
+            random_punches: self.random_punches.clone(),
         })
     }
 
@@ -1565,6 +1592,7 @@ pub struct PeerHandshake {
     /// Whether our handshake told the server we are `Open`.
     reachable: bool,
     punch_timing: PunchTiming,
+    random_punches: RandomPunches,
 }
 
 impl std::fmt::Debug for PeerHandshake {
@@ -1581,14 +1609,17 @@ impl std::fmt::Debug for PeerHandshake {
     }
 }
 
+/// The client's holepunch rounds, resolving to the socket to connect on and where to.
+/// `Sync` because hyperswarm keeps the connect future behind a lock.
+type PunchFuture = Pin<Box<dyn Future<Output = Result<(SocketRef, SocketAddr)>> + Send + Sync>>;
+
 enum HandshakeState {
     AwaitingReply(RpcDhtRequestFuture),
-    /// The server's reply said to punch; the rounds resolve to where to connect.
+    /// The server's reply said to punch.
     Punching {
-        /// In a `Mutex` only to make it `Sync`, which hyperswarm needs of a connect future it
-        /// keeps behind a lock; it is only reached through `&mut self`, so never locked.
-        punch: Pin<Box<dyn Future<Output = Result<SocketAddr>> + Send + Sync>>,
+        punch: PunchFuture,
         udx_remote_id: u32,
+        /// The socket the rounds started on. The punch may end on a birthday socket instead.
         puncher_socket: SocketRef,
     },
 }
@@ -1616,22 +1647,29 @@ impl Future for PeerHandshake {
                 // connect to it then, as JS's client does through its stream's `firewall` hook.
                 if let Poll::Ready(Ok(first)) = this.connection.poll_first_packet(cx) {
                     let main = this.socket_pool.main();
-                    let socket = if first.arrived_on == puncher_socket.socket().id() {
-                        puncher_socket
-                    } else {
-                        main
-                    };
-                    debug!(server = %first.from, "client: the server reached us first, connecting");
-                    this.connection
-                        .connect_on(&socket, first.from, udx_remote_id)?;
-                    return Poll::Ready(Ok(this.connection.clone()));
+                    let socket = [puncher_socket, main]
+                        .into_iter()
+                        .find(|socket| socket.socket().id() == first.arrived_on);
+                    match socket {
+                        Some(socket) => {
+                            debug!(server = %first.from, "client: the server reached us first, connecting");
+                            this.connection
+                                .connect_on(&socket, first.from, udx_remote_id)?;
+                            return Poll::Ready(Ok(this.connection.clone()));
+                        }
+                        // Only a birthday socket, out of sight inside the rounds. A server
+                        // waits for us to speak first, so leave it to the punch.
+                        None => {
+                            warn!(server = %first.from, "client: the server reached us on a birthday socket first; waiting for the punch")
+                        }
+                    }
                 }
-                let punched = match punch.as_mut().poll(cx) {
+                let (socket, punched) = match punch.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(outcome) => outcome?,
                 };
                 this.connection
-                    .connect_on(&puncher_socket, punched, udx_remote_id)?;
+                    .connect_on(&socket, punched, udx_remote_id)?;
                 return Poll::Ready(Ok(this.connection.clone()));
             }
         };
@@ -1675,6 +1713,8 @@ impl Future for PeerHandshake {
                 client_relay,
                 firewalled: self.firewalled,
                 timing: self.punch_timing,
+                pool: self.socket_pool.clone(),
+                random_punches: self.random_punches.clone(),
             };
             self.state = HandshakeState::Punching {
                 punch: Box::pin(rounds.run()),
@@ -2635,7 +2675,8 @@ mod test {
             CLIENT_UDX_ID,
             tx,
             Puncher::new(socket.clone(), Role::Responder, timing),
-            server.socket_pool.main(),
+            server.socket_pool.clone(),
+            server.random_punches.clone(),
             NatSampler::new(server.rpc.clone(), socket, true),
             crate::secure_payload::SecurePayload::new(SHARED_SECRET),
             Firewall::Consistent,

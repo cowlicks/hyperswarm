@@ -331,6 +331,9 @@ pub mod holepunch_error {
     pub const NONE: usize = 0;
     /// The sender is giving up on this connection.
     pub const ABORTED: usize = 1;
+    /// The sender is busy with another random punch. JS lets the other side come back later
+    /// if a blind relay holds the connection meanwhile, and gives up otherwise.
+    pub const TRY_LATER: usize = 3;
 }
 
 /// The negotiation that rides inside [`Holepunch::payload`], encrypted end to end.

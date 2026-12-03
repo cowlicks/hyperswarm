@@ -32,9 +32,9 @@ use crate::{
     nat::Nat,
     nat_sampler::NatSampler,
     next_router::connection::Connection,
-    puncher::{Puncher, RemoteAddress},
+    puncher::{Puncher, RandomPunchPermit, RandomPunches, RemoteAddress, is_random_punch},
     secure_payload::SecurePayload,
-    socket_pool::SocketRef,
+    socket_pool::{SocketPool, SocketRef},
 };
 
 /// How long a pending holepunch waits for the client to start punching. JS's
@@ -74,6 +74,11 @@ pub(crate) struct PendingHolepunch {
     puncher: Puncher,
     /// The node's main socket: the client's first packet may arrive there instead.
     main_socket: SocketRef,
+    /// For the birthday sockets, if our NAT is random.
+    pool: SocketPool,
+    random_punches: RandomPunches,
+    /// Held while we punch with a random NAT on either side, so the node runs one at a time.
+    random_punch: Option<RandomPunchPermit>,
     /// Until the analysis of the puncher's socket is in.
     sampler: Option<NatSampler>,
     analysis: Option<Nat>,
@@ -99,7 +104,8 @@ impl PendingHolepunch {
         udx_remote_id: u32,
         listener: mpsc::Sender<Result<Connection>>,
         puncher: Puncher,
-        main_socket: SocketRef,
+        pool: SocketPool,
+        random_punches: RandomPunches,
         sampler: NatSampler,
         payload: SecurePayload,
         remote_firewall: Firewall,
@@ -110,7 +116,10 @@ impl PendingHolepunch {
             udx_remote_id,
             listener,
             puncher,
-            main_socket,
+            main_socket: pool.main(),
+            pool,
+            random_punches,
+            random_punch: None,
             sampler: Some(sampler),
             analysis: None,
             payload,
@@ -176,12 +185,14 @@ impl PendingHolepunch {
         Poll::Pending
     }
 
-    /// Connect to the client on the socket its first packet came in on: the puncher's, if
-    /// the punch worked, or the main one, if the client dialled us there.
+    /// Connect to the client on the socket its first packet came in on: one of the
+    /// puncher's, if the punch worked, or the main one, if the client dialled us there.
     fn connect(&self, first: udx::FirstPacket) -> Ended {
         let client = first.from;
-        let socket = [self.puncher.socket(), &self.main_socket]
-            .into_iter()
+        let socket = self
+            .puncher
+            .sockets()
+            .chain([&self.main_socket])
             .find(|socket| socket.socket().id() == first.arrived_on);
         let Some(socket) = socket else {
             warn!(id = self.id, %client, "server puncher: the client's first packet came in on a socket we do not know");
@@ -265,15 +276,34 @@ impl PendingHolepunch {
             self.puncher.ping(SocketAddr::V4(client_address));
         }
 
-        if self.remote_punching {
-            // Only Consistent + Consistent is ported; the random cases come in slices F and G.
-            let both_consistent =
-                local_firewall.is_predictable() && self.remote_firewall.is_predictable();
-            if !both_consistent || self.puncher.remote_addresses().is_empty() {
-                debug!(id = self.id, ?local_firewall, remote_firewall = ?self.remote_firewall, "server puncher: no strategy for these NATs yet");
+        if self.remote_punching && !self.puncher.is_probing() {
+            if is_random_punch(local_firewall, self.remote_firewall) && self.random_punch.is_none()
+            {
+                // JS would answer `TRY_LATER` and let the client come back, but only when a
+                // blind relay holds the connection meanwhile (`relayToken`); Rust has none yet,
+                // and without one JS gives up with `TRY_LATER` as the reason.
+                let Some(permit) = self.random_punches.try_begin() else {
+                    debug!(
+                        id = self.id,
+                        "server puncher: another random punch is running, or ended too recently"
+                    );
+                    return Some(self.abort_with(
+                        holepunch_error::TRY_LATER,
+                        &request,
+                        relay,
+                        client_address,
+                        rpc,
+                    ));
+                };
+                self.random_punch = Some(permit);
+            }
+            if !self
+                .puncher
+                .punch(local_firewall, self.remote_firewall, &self.pool)
+            {
+                debug!(id = self.id, ?local_firewall, remote_firewall = ?self.remote_firewall, "server puncher: no strategy for these NATs");
                 return Some(self.abort(&request, relay, client_address, rpc));
             }
-            self.puncher.start_consistent_probe();
         }
 
         if local_firewall != Firewall::Unknown {
@@ -302,8 +332,26 @@ impl PendingHolepunch {
         client_address: SocketAddrV4,
         rpc: &Rpc,
     ) -> Ended {
+        self.abort_with(
+            holepunch_error::ABORTED,
+            request,
+            relay,
+            client_address,
+            rpc,
+        )
+    }
+
+    /// [`PendingHolepunch::abort`] with a reason other than `ABORTED`.
+    fn abort_with(
+        &self,
+        error: usize,
+        request: &RequestMsgData,
+        relay: SocketAddr,
+        client_address: SocketAddrV4,
+        rpc: &Rpc,
+    ) -> Ended {
         let reply = HolepunchPayloadBuilder::default()
-            .error(holepunch_error::ABORTED)
+            .error(error)
             .round(self.round)
             .build()
             .expect("every field has a default");

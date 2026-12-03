@@ -439,7 +439,7 @@ answer `tryLater`.
 | | What | Test |
 |---|---|---|
 | F1 | The puncher's two random strategies: random-port guesses (consistent side), birthday sockets and keep-alive (random side); injectable timing and a seedable port guesser | On `tapnat`: through in both directions; a tiny budget gives up |
-| F2 | Wiring both ends: the client and server rounds' random branches, the one-at-a-time limit and 20 s spacing, the delay and `tryLater` path, `stats.punches.random` | On `tapnat`, end to end through a public relay, both directions; a second punch waits its turn |
+| F2 | Wiring both ends: the client and server rounds' random branches, the one-at-a-time limit and 20 s spacing; busy gives up (`HOLEPUNCH_ABORTED` / `TRY_LATER`), since the waiting path needs blind relays | On `tapnat`, end to end through a public relay, both directions; a busy client or server gives up |
 | F3 | Slice G's refusal made explicit: a named error, no probing first | The symmetric + symmetric test, checking the error and that it fails fast |
 
 **F1 done** (`src/puncher.rs`). `Puncher::start_random_probes(host)` guesses ports;
@@ -459,6 +459,43 @@ birthday sockets. Making the responder never answer does not: the hit gets throu
 The consistent side's guess reaches a random client directly, and a random server's keep-alive
 from the socket that was hit reaches the client, whose NAT the matching guess just opened. The
 same holds in JS.
+
+**F2 done.** Both ends' rounds take the random branches:
+
+- **`Puncher::punch(local, remote, pool)`** is JS's `_punch`, shared by client and server: both
+  consistent probes; one random needs a verified address and then guesses ports or opens
+  birthday sockets; anything else has no strategy (`REMOTE_NOT_HOLEPUNCHABLE`).
+- **`RandomPunches`** is the node-wide count (JS's `_randomPunches`, `_randomPunchLimit` = 1,
+  `_lastRandomPunch`, `randomPunchInterval` = 20 s, now `PunchTiming::random_punch_interval`).
+  A `RandomPunchPermit` counts one punch until it is dropped, and dropping it starts the
+  interval. The client holds one from its punch round until the punch ends; the server from
+  the round that starts its punch until the pending holepunch ends.
+- **Busy means give up.** JS waits its turn and punches later through the server's relay
+  (the client's `punching: false` round, the server's `TRY_LATER` answer) only when a blind
+  relay holds the connection meanwhile (`relayToken`, from `relayThrough`). Without one JS
+  gives up: the client with `HOLEPUNCH_ABORTED`, the server answering error `TRY_LATER` (3).
+  Rust has no blind relays, so it does the same; the waiting path comes with them.
+- **The client connects on the socket it was reached on**, which may be a birthday socket:
+  `ClientHolepunch::run` now resolves to the socket and the address. A server packet arriving
+  first on a birthday socket is left to the punch (the rounds hold those sockets); a server
+  waits for the client to speak first anyway. The server connects on whichever of the
+  puncher's sockets the client's first packet reached.
+- **The client skips the "shaves off a roundtrip" session toward a random server**, as JS's
+  `probeRound` does: a random server's port toward the relay is not its port toward us.
+- **`connect` now says why it failed**: the last handshake's error, where it used to drop every
+  handshake error and return `ConnectionFailed`.
+
+Tests, end to end on `tapnat` through a public relay: a client behind a symmetric NAT reaches a
+server behind a port-restricted cone, and the reverse; a client busy with another random punch
+gives up (`HOLEPUNCH_ABORTED`), and a busy server turns the client away (`TRY_LATER`). In the
+puncher, the limit and the spacing. The end-to-end tests set the spacing to zero, because
+`connect` tries each peer the lookup finds and the spacing would turn away all but the first,
+hiding why the first failed. Negative controls: no random strategy fails both connection tests;
+either side ignoring the limit fails its busy test; a server connecting only on its first
+socket fails the random-server test.
+
+Not ported: JS's `dht.stats` (the `punches.consistent` / `punches.random` counters); Rust has
+no stats object at all yet.
 
 ### Slice G: case Random + Random
 
