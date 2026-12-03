@@ -425,6 +425,41 @@ Builds on slice P's pool. 256 sockets is `sqrt(65536)`, the birthday square root
 what buys the reliability: `randomPort()` draws from 64536 candidates, so 1750 probes at 20ms
 gives about 99.9%, with a median first hit around 3.5 seconds.
 
+JS's approach (`holepuncher.js`): the random side opens 256 pooled sockets, each sending a
+low-TTL punch at the consistent side's verified address, so its NAT holds 256 mappings toward
+it; after 100 ms it keeps them alive, cycling through the sockets every 20 ms (the first pass at
+low TTL). The consistent side sends at a random port in `1000..65536` on the random side's host
+every 20 ms. Both stop after 1750 sends. A node runs one random punch at a time
+(`_randomPunchLimit`), at least 20 s apart (`randomPunchInterval`); a client that has to wait
+says so (`punching: false`) and punches later through the server's relay, and a server can
+answer `tryLater`.
+
+**Sub-slices:**
+
+| | What | Test |
+|---|---|---|
+| F1 | The puncher's two random strategies: random-port guesses (consistent side), birthday sockets and keep-alive (random side); injectable timing and a seedable port guesser | On `tapnat`: through in both directions; a tiny budget gives up |
+| F2 | Wiring both ends: the client and server rounds' random branches, the one-at-a-time limit and 20 s spacing, the delay and `tryLater` path, `stats.punches.random` | On `tapnat`, end to end through a public relay, both directions; a second punch waits its turn |
+| F3 | Slice G's refusal made explicit: a named error, no probing first | The symmetric + symmetric test, checking the error and that it fails fast |
+
+**F1 done** (`src/puncher.rs`). `Puncher::start_random_probes(host)` guesses ports;
+`Puncher::start_birthday(pool, remote)` opens up to `BIRTHDAY_SOCKETS` sockets (fewer, with a
+warning, if the pool runs out) and keeps them alive. The puncher listens on every socket. A
+responder answers from the socket a punch came in on. An initiator keeps only the socket it
+was reached on, which `Puncher::socket` then returns, as JS's `onconnect(ref.socket, ..)`
+does; `Puncher::sockets` lists them all, for a server connecting on whichever one the client's
+first packet reached. `PunchTiming` gained `random_interval`, `random_tries` and
+`birthday_pause` (JS's 20 ms, 1750, 100 ms); tests run at 1 ms.
+
+Tests, on `tapnat` with a port-restricted cone facing a symmetric NAT: a consistent client
+guesses its way through to a random server; a random client is reached on one of its birthday
+sockets and switches to it; five guesses give up. About 1 s each at 1 ms per send. Negative
+controls: guessing one fixed port fails both success tests, and so does punching with no
+birthday sockets. Making the responder never answer does not: the hit gets through either way.
+The consistent side's guess reaches a random client directly, and a random server's keep-alive
+from the socket that was hit reaches the client, whose NAT the matching guess just opened. The
+same holds in JS.
+
 ### Slice G: case Random + Random
 
 Refuse, and relay instead. Mostly about making the refusal explicit and observable rather

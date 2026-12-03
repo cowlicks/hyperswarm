@@ -1,10 +1,18 @@
 //! Punching a hole through two NATs from one connection's socket.
 //!
-//! Port of the Consistent + Consistent half of `js/hyperdht/lib/holepuncher.js`. Each side
-//! sends one-byte datagrams from its pooled socket at the addresses the other side's NAT
-//! analysis gave. A datagram going out opens a mapping in the sender's own NAT; once both
-//! sides have sent, each NAT has a mapping that lets the other side's datagrams in, and the
-//! first one to arrive is the hole.
+//! Port of the punching half of `js/hyperdht/lib/holepuncher.js`. Each side sends one-byte
+//! datagrams from its pooled socket at the addresses the other side's NAT analysis gave. A
+//! datagram going out opens a mapping in the sender's own NAT; once both sides have sent,
+//! each NAT has a mapping that lets the other side's datagrams in, and the first one to
+//! arrive is the hole.
+//!
+//! That works when both NATs are consistent: each gives a socket the same external port
+//! whoever it sends to, so the port the other side sampled is the port to aim at. A random
+//! NAT gives a new port per destination, so nobody can know which port to aim at. With one
+//! side random, JS plays the birthday paradox instead: the random side opens
+//! [`BIRTHDAY_SOCKETS`] sockets toward the consistent side, so its NAT holds that many
+//! mappings, and the consistent side aims at random ports on the random side's host until one
+//! lands on one of them. Two random NATs have no strategy (slice G).
 //!
 //! JS runs the probe as a background loop that sleeps between rounds. Here it is a state
 //! machine its owner polls, with the next round as a timer it checks rather than a sleep it
@@ -14,15 +22,26 @@
 #![allow(dead_code)]
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
 
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::time::{Instant, Sleep};
+use tracing::{debug, warn};
 
-use crate::socket_pool::SocketRef;
+use crate::socket_pool::{SocketPool, SocketRef};
+
+/// How many sockets the random side punches from, its own included. JS's `BIRTHDAY_SOCKETS`:
+/// about the square root of the 64536 ports the other side guesses among, which is where the
+/// birthday paradox makes a match likely.
+pub const BIRTHDAY_SOCKETS: usize = 256;
+
+/// The lowest port the consistent side guesses. JS's `randomPort()` draws from
+/// `1000..65536`.
+const LOWEST_GUESSED_PORT: u16 = 1000;
 
 /// How often and how long to probe. Defaults are JS's; tests shrink them.
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +50,15 @@ pub struct PunchTiming {
     pub probe_interval: Duration,
     /// Rounds before giving up. JS tries 10.
     pub probe_rounds: u32,
+    /// Between sends when one NAT is random, on either side. JS sleeps 20 ms.
+    pub random_interval: Duration,
+    /// Sends before giving up when one NAT is random, on either side. JS tries 1750, about
+    /// 35 s at 20 ms; at 256 open mappings out of 64536 ports that hits about 99.9% of the
+    /// time.
+    pub random_tries: u32,
+    /// How long the random side waits after opening its birthday sockets before it starts
+    /// keeping them alive. JS's 100 ms, to let the burst settle.
+    pub birthday_pause: Duration,
 }
 
 impl Default for PunchTiming {
@@ -38,6 +66,9 @@ impl Default for PunchTiming {
         Self {
             probe_interval: Duration::from_secs(1),
             probe_rounds: 10,
+            random_interval: Duration::from_millis(20),
+            random_tries: 1750,
+            birthday_pause: Duration::from_millis(100),
         }
     }
 }
@@ -65,35 +96,76 @@ pub enum Role {
 }
 
 pub struct Puncher {
+    /// The socket this puncher sends from, and once an initiator is through, the one the
+    /// punch came in on.
     socket: SocketRef,
+    /// The random side's other sockets, while it plays the birthday paradox. JS's
+    /// `_allHolders` after the first.
+    birthday_sockets: Vec<SocketRef>,
     role: Role,
     timing: PunchTiming,
     remote_addresses: Vec<RemoteAddress>,
-    probe: Option<Probe>,
+    sending: Option<Sending>,
+    /// Picks the ports the consistent side guesses. Seeded in tests, so a failure replays.
+    port_guesser: StdRng,
     /// Where the first punch that got through came from. Only an initiator records it.
     reached: Option<SocketAddr>,
 }
 
-struct Probe {
-    /// Rounds sent so far.
-    rounds: u32,
-    next_round: Pin<Box<Sleep>>,
+/// What the puncher sends, and when the next send falls due.
+struct Sending {
+    strategy: Strategy,
+    /// Sends (rounds, for the consistent probe) made so far.
+    sent: u32,
+    next_send: Pin<Box<Sleep>>,
+}
+
+enum Strategy {
+    /// Both NATs consistent: every remote address, once a round. JS's `_consistentProbe`.
+    ConsistentProbe,
+    /// Our NAT consistent, theirs random: one random port on their host per send. JS's
+    /// `_randomProbes`.
+    RandomPorts { remote_host: IpAddr },
+    /// Our NAT random, theirs consistent: our sockets in turn, each at their address, the
+    /// first pass at low TTL. JS's `_keepAliveRandomNat`.
+    BirthdayKeepAlive {
+        remote: SocketAddr,
+        /// Index into our sockets, ours first then the birthday ones, of the next to send.
+        next_socket: usize,
+        /// Whether the current pass over the sockets is still the low-TTL one.
+        low_ttl_pass: bool,
+    },
 }
 
 impl Puncher {
     pub fn new(socket: SocketRef, role: Role, timing: PunchTiming) -> Self {
         Self {
             socket,
+            birthday_sockets: Vec::new(),
             role,
             timing,
             remote_addresses: Vec::new(),
-            probe: None,
+            sending: None,
+            port_guesser: StdRng::from_entropy(),
             reached: None,
         }
     }
 
+    /// Guess ports from a fixed sequence, so that a test replays.
+    pub fn seed_port_guesses(&mut self, seed: u64) {
+        self.port_guesser = StdRng::seed_from_u64(seed);
+    }
+
+    /// The socket this puncher sends from. Once an initiator has been reached, the socket
+    /// the punch came in on, which is the one to connect on.
     pub fn socket(&self) -> &SocketRef {
         &self.socket
+    }
+
+    /// Every socket a punch may come in on: ours, and the birthday ones while they last. A
+    /// responder connects on whichever the initiator's first packet reached.
+    pub fn sockets(&self) -> impl Iterator<Item = &SocketRef> {
+        std::iter::once(&self.socket).chain(&self.birthday_sockets)
     }
 
     /// The addresses to aim at, from the other side's latest holepunch payload.
@@ -128,83 +200,203 @@ impl Puncher {
     /// quick ping of its own (JS's "fast mode"), so the initiator's first round may already
     /// get through without it.
     pub fn start_consistent_probe(&mut self) {
-        if self.probe.is_some() || self.reached.is_some() {
-            return;
-        }
         let first_round_at = match self.role {
             Role::Initiator => Instant::now(),
             Role::Responder => Instant::now() + self.timing.probe_interval,
         };
-        self.probe = Some(Probe {
-            rounds: 0,
-            next_round: Box::pin(tokio::time::sleep_until(first_round_at)),
+        self.start(Strategy::ConsistentProbe, first_round_at);
+    }
+
+    /// Our NAT is consistent and theirs is random: aim at random ports on `remote_host`, the
+    /// host of their verified address, until one lands on a mapping their birthday sockets
+    /// opened. JS's `_randomProbes`.
+    pub fn start_random_probes(&mut self, remote_host: IpAddr) {
+        self.start(Strategy::RandomPorts { remote_host }, Instant::now());
+    }
+
+    /// Our NAT is random and theirs is consistent: open sockets from `pool` until we punch
+    /// from [`BIRTHDAY_SOCKETS`], each sending a low-TTL punch at `remote`, their verified
+    /// address, so that our NAT holds a mapping toward them for each. Then keep those
+    /// mappings alive and aimed at them while they guess ports. JS's `_openBirthdaySockets`
+    /// followed by `_keepAliveRandomNat`.
+    ///
+    /// A pool that runs out of sockets leaves fewer mappings, so worse odds, not a failure.
+    pub fn start_birthday(&mut self, pool: &SocketPool, remote: SocketAddr) {
+        if self.sending.is_some() || self.reached.is_some() {
+            return;
+        }
+        while self.birthday_sockets.len() + 1 < BIRTHDAY_SOCKETS {
+            let socket = match pool.acquire() {
+                Ok(socket) => socket,
+                Err(error) => {
+                    warn!(
+                        %error,
+                        opened = self.birthday_sockets.len(),
+                        "puncher: out of sockets for the birthday paradox, punching from fewer"
+                    );
+                    break;
+                }
+            };
+            socket.send_holepunch(remote, true);
+            self.birthday_sockets.push(socket);
+        }
+        debug!(
+            sockets = self.birthday_sockets.len() + 1,
+            %remote,
+            "puncher: birthday sockets open"
+        );
+        self.start(
+            Strategy::BirthdayKeepAlive {
+                remote,
+                next_socket: 0,
+                low_ttl_pass: true,
+            },
+            Instant::now() + self.timing.birthday_pause,
+        );
+    }
+
+    fn start(&mut self, strategy: Strategy, first_send_at: Instant) {
+        if self.sending.is_some() || self.reached.is_some() {
+            return;
+        }
+        self.sending = Some(Sending {
+            strategy,
+            sent: 0,
+            next_send: Box::pin(tokio::time::sleep_until(first_send_at)),
         });
     }
 
     pub fn is_probing(&self) -> bool {
-        self.probe.is_some()
+        self.sending.is_some()
     }
 
     pub fn reached(&self) -> Option<SocketAddr> {
         self.reached
     }
 
-    /// Answer punches and send probe rounds as they fall due.
+    /// Answer punches and send as sends fall due.
     ///
     /// For an initiator, `Ready(Some(addr))` the first time a punch gets through, with where
-    /// it came from: the hole. A responder never reports one. `Ready(None)` once the probe has
-    /// run out of rounds, or the socket is gone. `Pending` otherwise.
+    /// it came from: the hole. [`Puncher::socket`] is then the socket it came in on. A
+    /// responder never reports one. `Ready(None)` once the sends have run out, or our own
+    /// socket is gone. `Pending` otherwise.
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<SocketAddr>> {
-        loop {
-            match self.socket.poll_holepunch(cx) {
-                Poll::Ready(Some(from)) => {
-                    if let Some(reached) = self.on_punch(from) {
-                        return Poll::Ready(Some(reached));
-                    }
-                }
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => break,
-            }
+        if let Some(poll) = self.poll_punches(cx) {
+            return poll;
         }
 
-        let Some(probe) = self.probe.as_mut() else {
-            // Not probing: nothing ends this but its owner.
+        let Some(sending) = self.sending.as_mut() else {
+            // Not sending: nothing ends this but its owner.
             return Poll::Pending;
         };
-        while probe.next_round.as_mut().poll(cx).is_ready() {
-            if probe.rounds == self.timing.probe_rounds {
-                // The last round has had its interval to get an answer.
-                self.probe = None;
+        let (budget, interval) = match sending.strategy {
+            Strategy::ConsistentProbe => (self.timing.probe_rounds, self.timing.probe_interval),
+            Strategy::RandomPorts { .. } | Strategy::BirthdayKeepAlive { .. } => {
+                (self.timing.random_tries, self.timing.random_interval)
+            }
+        };
+        while sending.next_send.as_mut().poll(cx).is_ready() {
+            if sending.sent == budget {
+                // The last send has had its interval to get an answer.
+                debug!(sent = sending.sent, "puncher: out of sends, giving up");
+                self.sending = None;
                 return Poll::Ready(None);
             }
-            probe.rounds += 1;
-            for remote in &self.remote_addresses {
-                // JS's `(tries & 3) !== 0`: unverified addresses only on rounds 4, 8, ...
-                if remote.verified || probe.rounds.is_multiple_of(4) {
-                    self.socket.send_holepunch(remote.addr, false);
+            sending.sent += 1;
+            match &mut sending.strategy {
+                Strategy::ConsistentProbe => {
+                    for remote in &self.remote_addresses {
+                        // JS's `(tries & 3) !== 0`: unverified addresses only on rounds 4, 8, ...
+                        if remote.verified || sending.sent.is_multiple_of(4) {
+                            self.socket.send_holepunch(remote.addr, false);
+                        }
+                    }
+                }
+                Strategy::RandomPorts { remote_host } => {
+                    let port: u16 = self
+                        .port_guesser
+                        .gen_range(u32::from(LOWEST_GUESSED_PORT), 1 << 16)
+                        .try_into()
+                        .expect("below 1 << 16, so it fits");
+                    self.socket
+                        .send_holepunch(SocketAddr::new(*remote_host, port), false);
+                }
+                Strategy::BirthdayKeepAlive {
+                    remote,
+                    next_socket,
+                    low_ttl_pass,
+                } => {
+                    let socket_count = 1 + self.birthday_sockets.len();
+                    if *next_socket == socket_count {
+                        *next_socket = 0;
+                        *low_ttl_pass = false;
+                    }
+                    let socket = match *next_socket {
+                        0 => &self.socket,
+                        i => &self.birthday_sockets[i - 1],
+                    };
+                    socket.send_holepunch(*remote, *low_ttl_pass);
+                    *next_socket += 1;
                 }
             }
-            let next_round_at = Instant::now() + self.timing.probe_interval;
-            probe.next_round.as_mut().reset(next_round_at);
+            let next_send_at = Instant::now() + interval;
+            sending.next_send.as_mut().reset(next_send_at);
         }
         Poll::Pending
     }
 
-    /// A punch from `from` got through. Returns `from` if this initiator has just been
-    /// reached. JS's `_onholepunchmessage`.
-    fn on_punch(&mut self, from: SocketAddr) -> Option<SocketAddr> {
+    /// Take every punch that got through on any of our sockets. `Some` when that ends the
+    /// poll: an initiator reached, or our own socket gone.
+    fn poll_punches(&mut self, cx: &mut Context<'_>) -> Option<Poll<Option<SocketAddr>>> {
+        loop {
+            match self.socket.poll_holepunch(cx) {
+                Poll::Ready(Some(from)) => {
+                    if let Some(reached) = self.on_punch(from, None) {
+                        return Some(Poll::Ready(Some(reached)));
+                    }
+                }
+                Poll::Ready(None) => return Some(Poll::Ready(None)),
+                Poll::Pending => break,
+            }
+        }
+        for i in 0..self.birthday_sockets.len() {
+            // A birthday socket that is gone only takes its mapping with it.
+            while let Poll::Ready(Some(from)) = self.birthday_sockets[i].poll_holepunch(cx) {
+                if let Some(reached) = self.on_punch(from, Some(i)) {
+                    return Some(Poll::Ready(Some(reached)));
+                }
+            }
+        }
+        None
+    }
+
+    /// A punch from `from` got through, on our own socket (`None`) or birthday socket
+    /// `birthday`. Returns `from` if this initiator has just been reached. JS's
+    /// `_onholepunchmessage`.
+    fn on_punch(&mut self, from: SocketAddr, birthday: Option<usize>) -> Option<SocketAddr> {
         match self.role {
             Role::Responder => {
-                // JS answers every one: the initiator stops at the first answer it gets.
-                self.ping(from);
+                // JS answers every one, from the socket it came in on: the initiator stops at
+                // the first answer it gets.
+                let socket = match birthday {
+                    None => &self.socket,
+                    Some(i) => &self.birthday_sockets[i],
+                };
+                socket.send_holepunch(from, false);
                 None
             }
             Role::Initiator => {
                 if self.reached.is_some() {
                     return None;
                 }
+                // Keep only the socket the punch came in on, as JS does: that is where the
+                // hole is, and the rest go back to the pool.
+                if let Some(i) = birthday {
+                    self.socket = self.birthday_sockets.swap_remove(i);
+                }
+                self.birthday_sockets.clear();
                 self.reached = Some(from);
-                self.probe = None;
+                self.sending = None;
                 Some(from)
             }
         }
@@ -237,7 +429,9 @@ mod test {
     fn fast() -> PunchTiming {
         PunchTiming {
             probe_interval: Duration::from_millis(50),
-            probe_rounds: 10,
+            random_interval: Duration::from_millis(1),
+            birthday_pause: Duration::from_millis(5),
+            ..Default::default()
         }
     }
 
@@ -271,6 +465,125 @@ mod test {
         Ok(())
     }
 
+    /// Client behind a consistent NAT, server behind a random one: the client guesses ports,
+    /// the server opens birthday sockets. One of the guesses lands on a birthday mapping, and
+    /// the server's answer from that socket reaches the client.
+    #[tokio::test]
+    async fn a_consistent_client_guesses_its_way_through_to_a_random_server() -> Result<()> {
+        let outcome = punch_with_one_random_nat(Side::Server, fast()).await?;
+        let reached = outcome.client_reached.expect("a guess should land");
+        assert_eq!(reached.ip(), outcome.random_host);
+        Ok(())
+    }
+
+    /// The other way round: the client opens the birthday sockets and the server guesses. The
+    /// client is reached on one of its birthday sockets and keeps that one.
+    #[tokio::test]
+    async fn a_random_client_is_reached_on_one_of_its_birthday_sockets() -> Result<()> {
+        let outcome = punch_with_one_random_nat(Side::Client, fast()).await?;
+        let reached = outcome.client_reached.expect("a guess should land");
+        assert_eq!(reached, outcome.consistent_external);
+        assert_ne!(
+            outcome.client_socket_after, outcome.client_socket_before,
+            "reached on a birthday socket, so the puncher should have switched to it"
+        );
+        Ok(())
+    }
+
+    /// With only a handful of guesses, nothing lands, and the puncher gives up when they run
+    /// out rather than going on.
+    #[tokio::test]
+    async fn a_random_punch_gives_up_when_its_guesses_run_out() -> Result<()> {
+        let timing = PunchTiming {
+            random_tries: 5,
+            ..fast()
+        };
+        let outcome = punch_with_one_random_nat(Side::Server, timing).await?;
+        assert_eq!(outcome.client_reached, None);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Side {
+        Client,
+        Server,
+    }
+
+    struct RandomOutcome {
+        client_reached: Option<SocketAddr>,
+        /// The random NAT's external host.
+        random_host: IpAddr,
+        /// The consistent side's sampled, verified address.
+        consistent_external: SocketAddr,
+        client_socket_before: std::net::SocketAddr,
+        client_socket_after: std::net::SocketAddr,
+    }
+
+    /// A public network; a client and a server each behind a NAT of its own, the one on
+    /// `random_side` symmetric and the other a port-restricted cone. Each samples a pooled
+    /// socket; the consistent side guesses ports on the random side's host, and the random
+    /// side opens birthday sockets toward the consistent side's verified address.
+    async fn punch_with_one_random_nat(
+        random_side: Side,
+        timing: PunchTiming,
+    ) -> Result<RandomOutcome> {
+        let net = Network::new();
+        let bootstrap_addr = public_addr(0);
+        let public = public_network(&net, bootstrap_addr).await?;
+
+        tokio::select! {
+            _ = futures::future::join_all(public.iter().cloned().map(drive)) => {
+                unreachable!("a node's event loop never finishes")
+            }
+            result = async {
+                futures::future::try_join_all(public[1..].iter().map(Rpc::bootstrap)).await?;
+                let nat_for = |side| if side == random_side {
+                    NatConfig::symmetric()
+                } else {
+                    NatConfig::port_restricted_cone()
+                };
+                let client = natted_node(&net, bootstrap_addr, nat_for(Side::Client), "203.0.113.1", 1).await?;
+                let server = natted_node(&net, bootstrap_addr, nat_for(Side::Server), "203.0.113.2", 2).await?;
+                let (random, consistent) = match random_side {
+                    Side::Client => (&client, &server),
+                    Side::Server => (&server, &client),
+                };
+                assert_eq!(random.nat.firewall(), Firewall::Random, "precondition");
+                assert_eq!(consistent.nat.firewall(), Firewall::Consistent, "precondition");
+                let random_host = random.mapping_toward_bootstrap.ip();
+                let consistent_external = consistent.sampled_address();
+
+                let client_socket_before = client.socket.local_addr()?;
+                let mut client_puncher = Puncher::new(client.socket.clone(), Role::Initiator, timing);
+                let mut server_puncher = Puncher::new(server.socket.clone(), Role::Responder, timing);
+                client_puncher.seed_port_guesses(11);
+                server_puncher.seed_port_guesses(12);
+                let (random_puncher, random_pool, consistent_puncher) = match random_side {
+                    Side::Client => (&mut client_puncher, &client.pool, &mut server_puncher),
+                    Side::Server => (&mut server_puncher, &server.pool, &mut client_puncher),
+                };
+                random_puncher.start_birthday(random_pool, consistent_external);
+                consistent_puncher.start_random_probes(random_host);
+
+                let server_answering = async {
+                    poll_fn(|cx| server_puncher.poll_next(cx)).await;
+                    std::future::pending::<()>().await
+                };
+                let client_reached = tokio::select! {
+                    reached = poll_fn(|cx| client_puncher.poll_next(cx)) => reached,
+                    () = server_answering => unreachable!("the server answering never finishes"),
+                };
+                Ok::<_, Box<dyn std::error::Error>>(RandomOutcome {
+                    client_reached,
+                    random_host,
+                    consistent_external,
+                    client_socket_before,
+                    client_socket_after: client_puncher.socket().local_addr()?,
+                })
+            } => result,
+        }
+    }
+
     struct Outcome {
         client_reached: Option<SocketAddr>,
         server_external: SocketAddr,
@@ -282,18 +595,7 @@ mod test {
     async fn punch_between(nat_config: NatConfig, verified: bool) -> Result<Outcome> {
         let net = Network::new();
         let bootstrap_addr = public_addr(0);
-        let mut config = DhtConfig::default()
-            .empty_bootstrap_nodes()
-            .set_address(v4(bootstrap_addr));
-        config.socket = Some(on(net.bind(bootstrap_addr)?));
-        let mut public = vec![Rpc::with_config(config).await?];
-        for i in 1..PUBLIC_NODES {
-            let mut config = DhtConfig::default()
-                .set_firewalled(false)
-                .add_bootstrap_node(bootstrap_addr);
-            config.socket = Some(on(net.bind(public_addr(i))?));
-            public.push(Rpc::with_config(config).await?);
-        }
+        let public = public_network(&net, bootstrap_addr).await?;
 
         tokio::select! {
             _ = futures::future::join_all(public.iter().cloned().map(drive)) => {
@@ -327,8 +629,27 @@ mod test {
         }
     }
 
+    /// [`PUBLIC_NODES`] reachable nodes, the first of them the bootstrap node at
+    /// `bootstrap_addr`. Not yet bootstrapped or driven.
+    async fn public_network(net: &Network, bootstrap_addr: SocketAddr) -> Result<Vec<Rpc>> {
+        let mut config = DhtConfig::default()
+            .empty_bootstrap_nodes()
+            .set_address(v4(bootstrap_addr));
+        config.socket = Some(on(net.bind(bootstrap_addr)?));
+        let mut public = vec![Rpc::with_config(config).await?];
+        for i in 1..PUBLIC_NODES {
+            let mut config = DhtConfig::default()
+                .set_firewalled(false)
+                .add_bootstrap_node(bootstrap_addr);
+            config.socket = Some(on(net.bind(public_addr(i))?));
+            public.push(Rpc::with_config(config).await?);
+        }
+        Ok(public)
+    }
+
     struct NattedNode {
         _node: Rpc,
+        pool: SocketPool,
         socket: SocketRef,
         nat: crate::nat::Nat,
         /// Where the bootstrap node sees the pooled socket.
@@ -376,13 +697,15 @@ mod test {
         let socket_factory = config.socket_factory.clone();
         let node = Rpc::with_config(config).await?;
         node.bootstrap().await?;
-        let socket = SocketPool::new(node.clone(), socket_factory).acquire()?;
+        let pool = SocketPool::new(node.clone(), socket_factory);
+        let socket = pool.acquire()?;
         let analysis = NatSampler::new(node.clone(), socket.clone(), true).await;
         let mapping_toward_bootstrap = net
             .external_addr_for(nat, socket.local_addr()?, bootstrap_addr)
             .expect("sampling sent through the NAT");
         Ok(NattedNode {
             _node: node,
+            pool,
             socket,
             nat: analysis,
             mapping_toward_bootstrap,

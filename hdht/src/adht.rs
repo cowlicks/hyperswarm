@@ -2627,7 +2627,7 @@ mod test {
             Connection::new_with_rpc(cipher, SERVER_UDX_ID, &socket, server.rpc.clone())?;
         let timing = crate::puncher::PunchTiming {
             probe_interval: Duration::from_millis(50),
-            probe_rounds: 10,
+            ..Default::default()
         };
         let mut pending = PendingHolepunch::new(
             PENDING_ID,
