@@ -115,8 +115,13 @@ await new Promise(res => setTimeout(res, 500))
 #[tokio::test]
 async fn udx_js_rs_socket() -> Result<()> {
     let mut repl = make_repl().await;
+    // The stream is kept open: closing it would have the JS side ack its end packet, and a
+    // packet for a stream the socket no longer has arrives as a plain datagram.
     let UdxStuff {
-        socket, rs_port, ..
+        socket,
+        rs_port,
+        stream: _stream,
+        ..
     } = udx_setup(&mut repl).await?;
     repl.run(format!("a.send(Buffer.from('hello'), {rs_port})"))
         .await?;
