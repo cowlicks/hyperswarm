@@ -30,7 +30,7 @@ use hypercore_handshake::{Cipher, snow_keypair_from_secret_and_public};
 use tracing::{debug, error, info, instrument, trace, warn};
 
 use crate::{
-    DEFAULT_BOOTSTRAP, Error, Keypair, Result, Server,
+    DEFAULT_BOOTSTRAP, Error, Keypair, PeerHandshakeResponse, Result, Server,
     cenc::{
         AnnounceRequestValue, Firewall, HandshakeSteps, Holepunch, HolepunchInfo, NoisePayload,
         NoisePayloadBuilder, PeerHandshakePayload, PeerHandshakePayloadBuilder, RelayInfo,
@@ -41,7 +41,7 @@ use crate::{
     crypto::PublicKey,
     decode_peer_handshake_response,
     firewall_check::{FirewallCheck, reachable_address},
-    namespace,
+    lan, namespace,
     nat_sampler::NatSampler,
     next_router::{StreamIdMaker, connection::Connection},
     persistent::{MAX_RECORDS_PER_TOPIC, PeerRecordCache, PeerRouter, RouterEntry},
@@ -406,6 +406,8 @@ pub struct DhtInner {
     firewall_recheck: Option<Pin<Box<Sleep>>>,
     /// See [`DhtConfig::firewall_recheck_interval`].
     firewall_recheck_interval: Duration,
+    /// See [`DhtConfig::local_connection`].
+    local_connection: bool,
     /// The external host when the timer last started a check. JS's `_lastHost`: a node
     /// that is still on the same network does not check again.
     host_at_last_recheck: Option<Ipv4Addr>,
@@ -443,6 +445,7 @@ impl DhtInner {
         let socket_factory = config.socket_factory.clone();
         let check_firewall = config.check_firewall;
         let firewall_recheck_interval = config.firewall_recheck_interval;
+        let local_connection = config.local_connection;
         let rpc = Rpc::with_config(config).await?;
         Ok(Self {
             socket_pool: SocketPool::new(rpc.clone(), socket_factory),
@@ -458,6 +461,7 @@ impl DhtInner {
             firewall_check: None,
             firewall_recheck: None,
             firewall_recheck_interval,
+            local_connection,
             host_at_last_recheck: None,
             pending_holepunches: Default::default(),
             next_holepunch_id: 0,
@@ -476,8 +480,20 @@ impl DhtInner {
         };
         let reachable = reachable_address(&self.rpc, self.rpc.is_firewalled());
         let mut addresses: Vec<SocketAddrV4> = reachable.into_iter().collect();
-        if !bound.ip().is_unspecified() && reachable != Some(bound) {
-            addresses.push(bound);
+        // Our private addresses, for a peer behind the same NAT (see `lan`), as JS adds
+        // `localAddresses` to both sides' `addresses4`.
+        let local = if self.local_connection {
+            lan::local_addresses(bound)
+        } else {
+            (!bound.ip().is_unspecified())
+                .then_some(bound)
+                .into_iter()
+                .collect()
+        };
+        for address in local {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
         }
         let firewall = if reachable.is_some() {
             Firewall::Open
@@ -1414,6 +1430,15 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
     ) -> Result<PeerHandshake> {
         // `Open` only if strangers can reach us; told `Unknown`, a server punches to us.
         let (firewall, addresses) = self.handshake_firewall_and_addresses()?;
+        let lan_addresses = if self.local_connection {
+            addresses
+                .iter()
+                .filter(|address| lan::is_private(address.ip()))
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let relay_address = relay_address
             .map(|x| match x {
@@ -1474,6 +1499,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             target: IdBytes(generic_hash(&*remote_public_key)),
             firewalled: self.rpc.is_firewalled(),
             reachable: firewall == Firewall::Open,
+            lan_addresses,
             punch_timing: self.punch_timing,
             random_punches: self.random_punches.clone(),
         })
@@ -1591,6 +1617,9 @@ pub struct PeerHandshake {
     firewalled: bool,
     /// Whether our handshake told the server we are `Open`.
     reachable: bool,
+    /// Our private addresses, to find the server's on our subnet; empty without
+    /// [`DhtConfig::local_connection`].
+    lan_addresses: Vec<SocketAddrV4>,
     punch_timing: PunchTiming,
     random_punches: RandomPunches,
 }
@@ -1599,6 +1628,7 @@ impl std::fmt::Debug for PeerHandshake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match self.state {
             HandshakeState::AwaitingReply(_) => "awaiting reply",
+            HandshakeState::PingingLanAddress { .. } => "pinging the server's private address",
             HandshakeState::Punching { .. } => "punching",
         };
         f.debug_struct("PeerHandshake")
@@ -1615,6 +1645,13 @@ type PunchFuture = Pin<Box<dyn Future<Output = Result<(SocketRef, SocketAddr)>> 
 
 enum HandshakeState {
     AwaitingReply(RpcDhtRequestFuture),
+    /// The server is behind our NAT: checking we can reach its private address before
+    /// connecting there (see `lan`).
+    PingingLanAddress {
+        ping: RpcDhtRequestFuture,
+        server_address: SocketAddrV4,
+        udx_remote_id: u32,
+    },
     /// The server's reply said to punch.
     Punching {
         punch: PunchFuture,
@@ -1622,6 +1659,34 @@ enum HandshakeState {
         /// The socket the rounds started on. The punch may end on a birthday socket instead.
         puncher_socket: SocketRef,
     },
+}
+
+impl PeerHandshake {
+    /// The server's private address to connect to, if it is behind our NAT: our handshake went
+    /// through a relay that saw us at the server's public host, and the server offered private
+    /// addresses. The one on our subnet, else its first, as JS's `matchAddress(...) ||
+    /// serverAddresses[0]`.
+    fn server_lan_address(
+        &self,
+        reply: &PeerHandshakeResponse,
+        server_payload: &NoisePayload,
+    ) -> Option<SocketAddrV4> {
+        if self.lan_addresses.is_empty()
+            || !reply.relayed
+            || reply.client_address.ip() != reply.server_address.ip()
+        {
+            return None;
+        }
+        let server_private_addresses: Vec<SocketAddrV4> = server_payload
+            .addresses4
+            .iter()
+            .flatten()
+            .filter(|address| lan::is_private(address.ip()))
+            .copied()
+            .collect();
+        let first = *server_private_addresses.first()?;
+        Some(lan::match_address(&self.lan_addresses, &server_private_addresses).unwrap_or(first))
+    }
 }
 
 impl Future for PeerHandshake {
@@ -1636,6 +1701,25 @@ impl Future for PeerHandshake {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok(resp)) => resp,
             },
+            HandshakeState::PingingLanAddress {
+                ping,
+                server_address,
+                udx_remote_id,
+            } => {
+                return match Pin::new(ping).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    // JS gives up here too (`HOLEPUNCH_ABORTED`) rather than trying to punch.
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(Error::HolepunchFailed(format!(
+                        "HOLEPUNCH_ABORTED: the server's private address {server_address} did not answer: {error}"
+                    )))),
+                    Poll::Ready(Ok(_)) => {
+                        debug!(%server_address, "client: the server's private address answered, connecting");
+                        this.connection
+                            .connect((*server_address).into(), *udx_remote_id)?;
+                        Poll::Ready(Ok(this.connection.clone()))
+                    }
+                };
+            }
             HandshakeState::Punching {
                 punch,
                 udx_remote_id,
@@ -1687,6 +1771,25 @@ impl Future for PeerHandshake {
             .as_ref()
             .expect("TODO response SHOULD have udx_info")
             .id as u32;
+        // A server behind our NAT, which our handshake reached through a relay: connect over its
+        // private address instead of punching to our shared public one. JS's LAN shortcut in
+        // `holepunch()` (`connect.js`), after the cases where one side is `Open`.
+        if !self.reachable
+            && np.firewall != Firewall::Open
+            && let Some(server_address) = self.server_lan_address(&phs, &np)
+        {
+            debug!(%server_address, client_address = %phs.client_address, "client: the server is behind our NAT, pinging its private address");
+            let ping = self.rpc.request_from_builder(OutRequestBuilder::new(
+                Peer::new(server_address.into()),
+                PING,
+            ));
+            self.state = HandshakeState::PingingLanAddress {
+                ping,
+                server_address,
+                udx_remote_id,
+            };
+            return self.poll(cx);
+        }
         // Punch to a server that is not reachable as it is and offers relays to punch through,
         // when we are not reachable either. JS's `holepunch()` in `connect.js`. Dial anything
         // else: JS's open client instead waits for the server to dial it, and JS gives up on a

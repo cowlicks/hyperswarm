@@ -534,15 +534,11 @@ outputJson([
     Ok(())
 }
 
-/// A Rust client punches through to a JS server, both firewalled: Rust's probe and punch
-/// rounds against JS's `_onpeerholepunch`, sealed with a secret both derive. On loopback
-/// nothing filters packets, so what this checks is that the two agree on every round.
-#[tokio::test]
-async fn rs_client_punches_through_to_js_server() -> Result<()> {
-    let mut tn = Testnet::new().await?;
-    let bs_addr = tn.get_node_i_address(1).await?;
+/// A firewalled JS server listening on `tn`, whose received data lands in `server_rx_data`.
+/// Returns its public key.
+async fn listening_js_server(tn: &mut Testnet) -> Result<[u8; 32]> {
     tn.repl.run(JS_FIREWALLED_NODE).await?;
-    let pub_key: [u8; 32] = tn
+    Ok(tn
         .repl
         .json_run(
             "
@@ -555,20 +551,21 @@ await server.listen();
 outputJson([...server.publicKey]);
 ",
         )
-        .await?;
+        .await?)
+}
 
-    let dht = Dht::with_config(
-        DhtConfig::default()
-            .add_bootstrap_node(bs_addr)
-            .assume_firewalled(),
-    )
-    .await?;
+/// Connect a firewalled Rust node on `config` to the JS server `pub_key` and say "from rust".
+async fn rs_client_says_hello(
+    tn: &mut Testnet,
+    config: DhtConfig,
+    pub_key: [u8; 32],
+) -> Result<()> {
+    let dht = Dht::with_config(config.assume_firewalled()).await?;
     dht.bootstrap().await?;
     assert!(
         dht.firewalled(),
         "precondition: the Rust node stays firewalled"
     );
-
     let mut conn = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         dht.connect(pub_key.into(), None),
@@ -577,14 +574,55 @@ outputJson([...server.publicKey]);
     conn.send(b"from rust".into()).await?;
     let msg: String = tn.repl.get_name("server_rx_data").await?;
     assert_eq!(msg, "from rust");
+    Ok(())
+}
+
+/// A Rust client punches through to a JS server, both firewalled: Rust's probe and punch
+/// rounds against JS's `_onpeerholepunch`, sealed with a secret both derive. On loopback
+/// nothing filters packets, so what this checks is that the two agree on every round. The LAN
+/// shortcut is off: on loopback client and server share a host, so the client would connect
+/// over the server's private address instead.
+#[tokio::test]
+async fn rs_client_punches_through_to_js_server() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.get_node_i_address(1).await?;
+    let pub_key = listening_js_server(&mut tn).await?;
+    let config = DhtConfig::default()
+        .add_bootstrap_node(bs_addr)
+        .no_local_connection();
+    rs_client_says_hello(&mut tn, config, pub_key).await?;
     js_server_punched(&mut tn).await
 }
 
-/// A JS client punches through to a Rust server, both firewalled: JS's rounds against
-/// Rust's `on_peer_holepunch_as_server`.
+/// A Rust client behind the same NAT as a JS server connects over the server's private
+/// address, without punching: the LAN shortcut, against JS's server sharing its addresses. On
+/// loopback both share the host 127.0.0.1, as two machines behind one router share its public
+/// address.
 #[tokio::test]
-async fn js_client_punches_through_to_rs_server() -> Result<()> {
+async fn rs_client_takes_the_lan_shortcut_to_js_server() -> Result<()> {
     let mut tn = Testnet::new().await?;
+    let bs_addr = tn.get_node_i_address(1).await?;
+    let pub_key = listening_js_server(&mut tn).await?;
+    rs_client_says_hello(
+        &mut tn,
+        DhtConfig::default().add_bootstrap_node(bs_addr),
+        pub_key,
+    )
+    .await?;
+    let punches: usize = tn
+        .repl
+        .json_run("outputJson(js_node.stats.punches.consistent + js_node.stats.punches.random)")
+        .await?;
+    assert_eq!(
+        punches, 0,
+        "the JS server punched instead of being reached directly"
+    );
+    Ok(())
+}
+
+/// A firewalled Rust server on `tn`, a JS client connecting to it with `connect_options` (a JS
+/// object literal), and "from js" sent across. Leaves the client in the REPL as `socket`.
+async fn js_client_says_hello(tn: &mut Testnet, connect_options: &str) -> Result<()> {
     let bs_addr = tn.get_node_i_address(1).await?;
     tn.repl.run(JS_FIREWALLED_NODE).await?;
 
@@ -613,7 +651,7 @@ async fn js_client_punches_through_to_rs_server() -> Result<()> {
     tn.repl
         .run(format!(
             "
-socket = js_node.connect(Buffer.from({:?}), {{ localConnection: false }});
+socket = js_node.connect(Buffer.from({:?}), {connect_options});
 socket.on('error', e => console.error('client error', e));
 opened = new Promise(resolve => socket.on('open', resolve));
 ",
@@ -635,7 +673,42 @@ opened = new Promise(resolve => socket.on('open', resolve));
         panic!("the Rust server should hear the JS client");
     };
     assert_eq!(msg, b"from js");
+    Ok(())
+}
+
+/// A JS client punches through to a Rust server, both firewalled: JS's rounds against
+/// Rust's `on_peer_holepunch_as_server`. `localConnection: false`: on loopback client and
+/// server share a host, and JS's LAN shortcut would ping the server's private address and
+/// connect without punching.
+#[tokio::test]
+async fn js_client_punches_through_to_rs_server() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    js_client_says_hello(&mut tn, "{ localConnection: false }").await?;
     js_client_came_through_a_punch(&mut tn).await
+}
+
+/// A JS client behind the same NAT as a Rust server connects over the server's private
+/// address, without punching: JS's LAN shortcut, against the private addresses a Rust server
+/// now shares and the pending holepunch that takes a client on its main socket.
+#[tokio::test]
+async fn js_client_takes_the_lan_shortcut_to_rs_server() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    js_client_says_hello(&mut tn, "{}").await?;
+    let (on_the_main_socket, punches): (bool, usize) = tn
+        .repl
+        .json_run(
+            "outputJson([
+    socket.rawStream.socket === js_node.io.serverSocket,
+    js_node.stats.punches.consistent + js_node.stats.punches.random + js_node.stats.punches.open,
+])",
+        )
+        .await?;
+    assert!(
+        on_the_main_socket,
+        "the JS client should connect from its node's main socket, as its LAN shortcut does"
+    );
+    assert_eq!(punches, 0, "the JS client punched or dialled instead");
+    Ok(())
 }
 
 /// Test Rust's unannounce. The steps:

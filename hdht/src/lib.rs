@@ -32,6 +32,7 @@ mod cenc;
 mod client_holepunch;
 mod crypto;
 mod firewall_check;
+mod lan;
 mod nat;
 mod nat_sampler;
 mod next_router;
@@ -154,7 +155,7 @@ pub struct PeerHandshakeResponse {
     noise: Vec<u8>,
     relayed: bool,
     server_address: SocketAddrV4,
-    #[expect(unused)]
+    /// Our address as the node that replied saw it: on a relayed handshake, our public one.
     client_address: SocketAddrV4,
 }
 impl PeerHandshakeResponse {

@@ -319,7 +319,12 @@ connects to wherever the server's punch came from. On failure it sends an `ABORT
 the server dials the client, and the client dials the server. Two small differences remain:
 an `OPEN` JS client waits for the server to dial it where a Rust one dials too, and JS gives up
 on a server it can neither reach nor punch to (`CANNOT_HOLEPUNCH`) where Rust dials anyway.
-JS's LAN shortcut is not ported.
+Before punching, a client takes JS's LAN shortcut (`hdht/src/lan.rs`): both sides share their
+private addresses in the handshake, and a client whose relayed handshake shows the server at
+its own public host pings the server's private address on its subnet and connects there. The
+server needs nothing extra, since its pending holepunch already takes a client's first packet
+on its main socket. `DhtConfig::no_local_connection()` turns it off, as JS's
+`localConnection: false` does.
 
 These rules only work because a connection waiting on one socket still hears traffic on
 another. libudx gives every socket of a udx instance one stream table (`udx.c:1928`,
@@ -361,8 +366,8 @@ keeps a Rust node firewalled by skipping its firewall check; a JS node gets the 
 `ephemeral: true, quickFirewall: false`. With both sides firewalled on loopback, connections
 go through every holepunch round even though nothing filters packets:
 
-- `rs_client_punches_through_to_js_server`: Rust's rounds against JS's `_onpeerholepunch`.
-  Evidence: the JS server's `stats.punches.consistent`, which only goes up once the client's
+- `rs_client_punches_through_to_js_server`: Rust's rounds against JS's `_onpeerholepunch`,
+  with the Rust client's LAN shortcut off (`no_local_connection()`). Evidence: the JS server's `stats.punches.consistent`, which only goes up once the client's
   round says it is punching.
 - `js_client_punches_through_to_rs_server`: JS's rounds against Rust's server side, with JS's
   LAN shortcut off (`localConnection: false`), since on loopback it would otherwise connect
@@ -370,6 +375,9 @@ go through every holepunch round even though nothing filters packets:
   dialled directly. JS's punch counter is no evidence for a client: on loopback the Rust
   server's fast-mode punch reaches the client during the probe round, and JS connects
   without ever calling `punch()`.
+- `rs_client_takes_the_lan_shortcut_to_js_server` and `js_client_takes_the_lan_shortcut_to_rs_server`:
+  each client, with its shortcut on, connects over the other's private address. Evidence: no
+  punches on the JS side, and a JS client's stream on its node's main socket.
 
 Each check fails when the Rust side does not punch (server offers no holepunch; client never
 punches). Both connect in about half a second.

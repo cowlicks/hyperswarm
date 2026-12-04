@@ -899,6 +899,11 @@ pub struct DhtConfig {
     /// skipped while the node's external host stays the same. JS's `STABLE_TICKS` and
     /// `MORE_STABLE_TICKS`: 20 and 60 minutes. `rpc` never reads it.
     pub firewall_recheck_interval: Duration,
+    /// Whether hyperdht shares this node's private addresses in its handshakes and, as a client
+    /// behind the same NAT as the server, connects over them instead of punching. JS's
+    /// `localConnection` (client) and `shareLocalAddress` (server) options, both on by default.
+    /// See [`DhtConfig::no_local_connection`]. `rpc` never reads it.
+    pub local_connection: bool,
 }
 
 /// Makes a fresh socket each time it is asked. See [`DhtConfig::socket_factory`].
@@ -950,6 +955,7 @@ impl Default for DhtConfig {
             firewalled: true,
             check_firewall: true,
             firewall_recheck_interval: Duration::from_secs(20 * 60),
+            local_connection: true,
         }
     }
 }
@@ -1021,6 +1027,13 @@ impl DhtConfig {
     /// (no adaptive checks) and `quickFirewall: false` (none during bootstrap).
     pub fn assume_firewalled(mut self) -> Self {
         self.check_firewall = false;
+        self
+    }
+    /// Neither share private addresses nor connect over them, so that peers on one host or one
+    /// network punch, as JS's `localConnection: false`. On loopback every peer shares a host,
+    /// so a test of punching needs this. See [`DhtConfig::local_connection`].
+    pub fn no_local_connection(mut self) -> Self {
+        self.local_connection = false;
         self
     }
 }
