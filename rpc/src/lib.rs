@@ -108,29 +108,29 @@ pub const PEERS_CMD: usize = 3;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Error from compact_encoding: {0}")]
-    CompactEncodingError(EncodingError),
+    CompactEncoding(EncodingError),
     #[error("IO Eror")]
-    IoError(#[from] std::io::Error),
+    Io(#[from] std::io::Error),
     #[error("Invalid RPC command in message: {0}")]
     InvalidRpcCommand(u8),
     #[error("Incorrect message ID size. Expected 32. Error: {0}")]
     IncorrectMessageIdSize(TryFromSliceError),
     #[error("Error in libsodium's genric_hash function. Return value: {0}")]
-    LibSodiumGenericHashError(i32),
+    LibSodiumGenericHash(i32),
     #[error("RpcDhtBuilderError: {0}")]
-    RpcDhtBuilderError(#[from] RpcInnerBuilderError),
+    RpcDhtBuilder(#[from] RpcInnerBuilderError),
     #[error("RecvError: {0}")]
-    RecvError(#[from] RecvError),
+    Recv(#[from] RecvError),
     #[error("AddrParseError: {0}")]
-    AddrParseError(#[from] AddrParseError),
+    AddrParse(#[from] AddrParseError),
     #[error("Requests must have a 'to' field")]
     RequestRequiresToField,
     #[error("Ipv6 not supported")]
     Ipv6NotSupported,
     #[error("Error trying to send message to IoHandler")]
-    RequestChannelSendError(),
+    RequestChannelSend(),
     #[error("Error building request. Missing field: {0}")]
-    RequestBuilderError(String),
+    RequestBuilder(String),
     #[error("Request timed out after {0:?}")]
     Timeout(Duration),
 }
@@ -140,7 +140,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// TODO make EncodingError impl Error trait
 impl From<EncodingError> for Error {
     fn from(value: EncodingError) -> Self {
-        Error::CompactEncodingError(value)
+        Error::CompactEncoding(value)
     }
 }
 
@@ -473,11 +473,7 @@ impl Rpc {
     /// its punches whether or not anything is consuming the node's events. `None` once the
     /// socket is detached, or for one that was never attached (including the main socket,
     /// where holepunches are dropped).
-    pub fn poll_holepunch(
-        &self,
-        socket: SocketId,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<SocketAddr>> {
+    pub fn poll_holepunch(&self, socket: SocketId, cx: &Context<'_>) -> Poll<Option<SocketAddr>> {
         let mut inner = self.inner.lock().unwrap();
         Pin::new(&mut *inner).poll_engine(cx);
         match inner.holepunch_inboxes.get_mut(&socket) {
@@ -781,9 +777,7 @@ impl Future for QueryNext {
             let mut inner = self.inner.lock().unwrap();
             Pin::new(&mut *inner).poll_engine(cx);
         }
-        Pin::new(&mut self.result_rx)
-            .poll(cx)
-            .map_err(Error::RecvError)
+        Pin::new(&mut self.result_rx).poll(cx).map_err(Error::Recv)
     }
 }
 
@@ -795,7 +789,7 @@ macro_rules! future_poller {
             let mut inner = $self.inner.lock().unwrap();
             Pin::new(&mut *inner).poll_engine($cx);
         }
-        Pin::new(&mut $self.rx).poll($cx).map_err(Error::RecvError)
+        Pin::new(&mut $self.rx).poll($cx).map_err(Error::Recv)
     }};
 }
 
@@ -816,7 +810,7 @@ impl Future for BootstrapFuture {
 #[derive(Debug)]
 ///
 /// It ends when the node hears back or gives up: a reply, [`Error::Timeout`] once the request
-/// has been sent as many times as it may be, or [`Error::RecvError`] if the socket it was
+/// has been sent as many times as it may be, or [`Error::Recv`] if the socket it was
 /// sent from is detached first.
 pub struct RpcDhtRequestFuture {
     inner: Arc<Mutex<RpcInner>>,
@@ -840,7 +834,7 @@ impl Future for RpcDhtRequestFuture {
         // timer is what wakes us to let it.
         match Pin::new(&mut self.rx).poll(cx) {
             Poll::Ready(Ok(outcome)) => Poll::Ready(outcome),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(Error::RecvError(e))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(Error::Recv(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -2292,7 +2286,7 @@ impl IdBytes {
         Self(key)
     }
 
-    pub fn to_vec(&self) -> Vec<u8> {
+    pub fn to_vec(self) -> Vec<u8> {
         self.0.to_vec()
     }
     pub fn distance(&self, other: impl AsRef<[u8]>) -> Distance {

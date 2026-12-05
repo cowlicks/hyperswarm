@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Breaking: `Error` variants no longer end in `Error`: `CompactEncodingError`, `IoError`,
+  `LibSodiumGenericHashError`, `RpcDhtBuilderError`, `RecvError`, `AddrParseError`,
+  `RequestChannelSendError` and `RequestBuilderError` are now `CompactEncoding`, `Io`,
+  `LibSodiumGenericHash`, `RpcDhtBuilder`, `Recv`, `AddrParse`, `RequestChannelSend` and
+  `RequestBuilder`.
+- Breaking: `IdBytes::to_vec` takes `self` by value, since `IdBytes` is `Copy`.
+- Breaking: `Rpc::poll_holepunch` takes `cx: &Context` instead of `&mut Context`; it only
+  registers the waker. Callers holding a `&mut Context` pass it unchanged.
+- Clippy now lints the public API too (`avoid-breaking-exported-api = false` in `.clippy.toml`).
+
 ### Removed
 
 

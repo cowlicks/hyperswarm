@@ -89,23 +89,23 @@ pub const PEERS_CMD: usize = 3;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Error from dht_rpc: {0}")]
-    RpcError(#[from] ::dht_rpc::Error),
+    Rpc(#[from] ::dht_rpc::Error),
     #[error("Error from compact_encoding: {0}")]
-    CompactEncodingError(EncodingError),
+    CompactEncoding(EncodingError),
     #[error("IO Eror")]
-    IoError(#[from] std::io::Error),
+    Io(#[from] std::io::Error),
     #[error("Invalid RPC command in message: {0}")]
     InvalidRpcCommand(u8),
     #[error("Incorrect message ID size. Expected 32. Error: {0}")]
     IncorrectMessageIdSize(TryFromSliceError),
     #[error("Error in libsodium's genric_hash function. Return value: {0}")]
-    LibSodiumGenericHashError(i32),
+    LibSodiumGenericHash(i32),
     #[error("RpcDhtBuilderError: {0}")]
-    RpcDhtBuilderError(#[from] RpcInnerBuilderError),
+    RpcDhtBuilder(#[from] RpcInnerBuilderError),
     #[error("RecvError: {0}")]
-    RecvError(#[from] RecvError),
+    Recv(#[from] RecvError),
     #[error("AddrParseError: {0}")]
-    AddrParseError(#[from] AddrParseError),
+    AddrParse(#[from] AddrParseError),
     #[error("Requests must have a 'to' field")]
     RequestRequiresToField,
     #[error("Ipv6 not supported")]
@@ -121,7 +121,7 @@ pub enum Error {
     #[error("Error building RelayThroughInfo: {0}")]
     RelayThroughInfoBuilder(#[from] RelayThroughInfoBuilderError),
     #[error("Hypercore Protocol Error: {0}")]
-    HypercoreProtocolError(#[from] hypercore_handshake::Error),
+    HypercoreProtocol(#[from] hypercore_handshake::Error),
     // TODO make err  more useful here
     #[error("Peer handshake failed: {0}")]
     PeerHandshakeFailed(String),
@@ -146,7 +146,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// TODO make EncodingError impl Error trait
 impl From<EncodingError> for Error {
     fn from(value: EncodingError) -> Self {
-        Error::CompactEncodingError(value)
+        Error::CompactEncoding(value)
     }
 }
 

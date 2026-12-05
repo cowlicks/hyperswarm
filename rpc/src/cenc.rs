@@ -140,7 +140,7 @@ pub(crate) fn generic_hash_with_key(input: &[u8], key: &[u8]) -> Result<[u8; HAS
         )
     };
     if ret != 0 {
-        return Err(Error::LibSodiumGenericHashError(ret));
+        return Err(Error::LibSodiumGenericHash(ret));
     }
     Ok(out)
 }

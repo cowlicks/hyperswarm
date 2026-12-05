@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Breaking: `Error` variants no longer end in `Error`: `RpcError`, `CompactEncodingError`,
+  `IoError`, `LibSodiumGenericHashError`, `RpcDhtBuilderError`, `RecvError`, `AddrParseError`
+  and `HypercoreProtocolError` are now `Rpc`, `CompactEncoding`, `Io`, `LibSodiumGenericHash`,
+  `RpcDhtBuilder`, `Recv`, `AddrParse` and `HypercoreProtocol`.
+- Breaking: `on_peer_handshake_as_relay` takes `&self` instead of `&mut self`.
+- Clippy now lints the public API too (`avoid-breaking-exported-api = false` in `.clippy.toml`).
+
 ### Removed
 
 

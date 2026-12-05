@@ -106,7 +106,7 @@ impl SocketRef {
     /// The next sender whose holepunch datagram got through to this socket. `None` for the
     /// main socket, where holepunches are dropped, and once the node is gone. See
     /// [`Rpc::poll_holepunch`].
-    pub fn poll_holepunch(&self, cx: &mut Context<'_>) -> Poll<Option<SocketAddr>> {
+    pub fn poll_holepunch(&self, cx: &Context<'_>) -> Poll<Option<SocketAddr>> {
         match self.0.detach_from.as_ref().and_then(WeakRpc::upgrade) {
             Some(rpc) => rpc.poll_holepunch(self.0.id, cx),
             None => Poll::Ready(None),

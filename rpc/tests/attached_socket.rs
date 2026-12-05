@@ -149,7 +149,7 @@ async fn detaching_fails_requests_still_in_flight() -> Result<()> {
                 .expect("an abandoned request should fail at once, not wait for a timeout");
 
             assert!(
-                matches!(outcome, Err(Error::RecvError(_))),
+                matches!(outcome, Err(Error::Recv(_))),
                 "expected the request to be abandoned, got {outcome:?}"
             );
             assert!(started.elapsed() < Duration::from_millis(500));

@@ -226,7 +226,7 @@ impl Connection {
     /// receive it (`udx::UdxSocket::share_streams_with`). An error once connected.
     pub(crate) fn poll_first_packet(
         &self,
-        cx: &mut Context<'_>,
+        cx: &Context<'_>,
     ) -> Poll<Result<udx::FirstPacket, Error>> {
         match &self.inner.read().unwrap().step {
             ConnStep::Start(half_open) => half_open.poll_first_packet(cx).map_err(Error::from),

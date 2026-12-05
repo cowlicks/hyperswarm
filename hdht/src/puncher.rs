@@ -448,7 +448,7 @@ impl Puncher {
 
     /// Take every punch that got through on any of our sockets. `Some` when that ends the
     /// poll: an initiator reached, or our own socket gone.
-    fn poll_punches(&mut self, cx: &mut Context<'_>) -> Option<Poll<Option<SocketAddr>>> {
+    fn poll_punches(&mut self, cx: &Context<'_>) -> Option<Poll<Option<SocketAddr>>> {
         loop {
             match self.socket.poll_holepunch(cx) {
                 Poll::Ready(Some(from)) => {

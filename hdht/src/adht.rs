@@ -801,7 +801,7 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
     /// Handle PeerHandshake when we are a relay.
     /// Relay doesn't create a UDX connection. Just pass message around to the server.
     pub fn on_peer_handshake_as_relay(
-        &mut self,
+        &self,
         request: &RequestMsgData,
         from_peer: &Peer,
         php: PeerHandshakePayload,
