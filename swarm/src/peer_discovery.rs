@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use dht_rpc::{Commit, IdBytes};
+use dht_rpc::IdBytes;
 use futures::Stream;
 use hyperdht::{
     Keypair,
@@ -106,10 +106,7 @@ impl PeerDiscovery {
         Box::new(if opts.server() {
             ActiveQuery::Announce(dht.announce(topic, keypair.clone(), relay_addresses.to_vec()))
         } else {
-            ActiveQuery::Lookup(
-                dht.lookup(topic, Commit::No)
-                    .expect("lookup creation failed"),
-            )
+            ActiveQuery::Lookup(dht.lookup(topic).expect("lookup creation failed"))
         })
     }
 

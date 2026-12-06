@@ -21,7 +21,7 @@ use tokio::{
 
 use compact_encoding::CompactEncoding;
 use dht_rpc::{
-    BootstrapFuture, Commit, CustomCommandRequest, DhtConfig, ExternalCommand, IdBytes, InResponse,
+    BootstrapFuture, CustomCommandRequest, DhtConfig, ExternalCommand, IdBytes, InResponse,
     OutRequestBuilder, Peer, QueryArgs, QueryId, QueryNext, RequestMsgData, Rpc,
     RpcDhtRequestFuture, SocketId, commands::PING, generic_hash,
 };
@@ -227,8 +227,8 @@ impl Dht {
             self.inner.clone(),
         )
     }
-    pub fn lookup(&self, target: IdBytes, commit: Commit) -> Result<Lookup> {
-        self.inner.read().unwrap().lookup(target, commit)
+    pub fn lookup(&self, target: IdBytes) -> Result<Lookup> {
+        self.inner.read().unwrap().lookup(target)
     }
     pub fn find_peer(
         &self,
@@ -616,7 +616,7 @@ impl DhtInner {
             values::LOOKUP => self.on_lookup(&request, &peer, socket)?,
             values::ANNOUNCE => self.on_announce(*request, peer, socket)?,
             values::UNANNOUNCE => self.on_unannounce(&request, &peer, socket)?,
-            x => todo!("{x}"),
+            cmd => warn!("received request with unknown command [{cmd:?}]"),
         }
         Ok(())
     }
@@ -1349,10 +1349,8 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         }
     }
 
-    pub fn lookup(&self, target: IdBytes, commit: Commit) -> Result<Lookup> {
-        let query = self
-            .rpc
-            .query(QueryArgs::new(commands::LOOKUP, target).commit(commit));
+    pub fn lookup(&self, target: IdBytes) -> Result<Lookup> {
+        let query = self.rpc.query(QueryArgs::new(commands::LOOKUP, target));
         Ok(Lookup {
             query,
             topic: target,
@@ -1554,7 +1552,6 @@ impl Stream for DhtInner {
             };
             match event {
                 dht_rpc::RpcEvent::CustomRequest(request) => self.on_request(request)?,
-                dht_rpc::RpcEvent::ReadyToCommit { .. } => todo!(),
                 // JS checks as part of bootstrapping, once it has nodes to ask. Settling on an
                 // id bootstraps again, by which time there is nothing left to check.
                 dht_rpc::RpcEvent::Bootstrapped(_) => {
@@ -1758,19 +1755,31 @@ impl Future for PeerHandshake {
             }
         };
 
+        // The reply is the server's to write, so anything wrong with it fails this handshake,
+        // and `ConnectFuture` moves on to the next peer, rather than taking the node down.
         let phs = decode_peer_handshake_response(&resp)?;
-        let hypercore_handshake::CipherEvent::HandshakePayload(payload) =
-            self.connection.receive_next(phs.noise.clone())?
-        else {
-            todo!()
+        let payload = match self.connection.receive_next(phs.noise.clone())? {
+            hypercore_handshake::CipherEvent::HandshakePayload(payload) => payload,
+            hypercore_handshake::CipherEvent::Message(_) => {
+                return Poll::Ready(Err(Error::BadMsgFromPeer(
+                    "the server's handshake reply carried a message, not a handshake payload"
+                        .into(),
+                )));
+            }
+            hypercore_handshake::CipherEvent::ErrStuff(error) => {
+                return Poll::Ready(Err(Error::BadMsgFromPeer(format!(
+                    "could not read the server's handshake reply: {error}"
+                ))));
+            }
         };
         let (np, rest) = NoisePayload::decode(&payload)?;
         debug_assert!(rest.is_empty());
-        let udx_remote_id = np
-            .udx
-            .as_ref()
-            .expect("TODO response SHOULD have udx_info")
-            .id as u32;
+        let Some(udx) = np.udx.as_ref() else {
+            return Poll::Ready(Err(Error::BadMsgFromPeer(
+                "the server's handshake reply has no UDX stream to connect to".into(),
+            )));
+        };
+        let udx_remote_id = udx.id as u32;
         // A server behind our NAT, which our handshake reached through a relay: connect over its
         // private address instead of punching to our shared public one. JS's LAN shortcut in
         // `holepunch()` (`connect.js`), after the cases where one side is `Open`.
@@ -2281,6 +2290,90 @@ mod test {
     use dht_rpc::MsgData;
 
     use super::*;
+
+    /// A server's handshake reply is the server's to write. One that decrypts but names no UDX
+    /// stream to connect to fails the handshake, so `ConnectFuture` can try the next peer,
+    /// instead of panicking the client.
+    #[tokio::test]
+    async fn a_handshake_reply_without_udx_info_fails_the_handshake() -> Result<()> {
+        let server_keypair = Keypair::default();
+        let mut server = Rpc::with_config(
+            DhtConfig::default()
+                .set_firewalled(false)
+                .empty_bootstrap_nodes()
+                .bind("127.0.0.1:0")?,
+        )
+        .await?;
+        let server_address = server.local_addr()?;
+        let client = Dht::with_config(
+            DhtConfig::default()
+                .set_firewalled(false)
+                .empty_bootstrap_nodes()
+                .bind("127.0.0.1:0")?,
+        )
+        .await?;
+
+        // Answers a handshake properly, except that its payload leaves out `udx`.
+        let serve = async {
+            while let Some(event) = futures::StreamExt::next(&mut server).await {
+                let dht_rpc::RpcEvent::CustomRequest(request) = event else {
+                    continue;
+                };
+                let (handshake, _) =
+                    PeerHandshakePayload::decode(request.request.value.as_deref().unwrap())?;
+                let (secret, public) = server_keypair.to_snow_secret_and_public_parts();
+                let mut cipher = Cipher::resp_from_private_with_prologue(
+                    None,
+                    &snow_keypair_from_secret_and_public(secret, public),
+                    &namespace::PEER_HANDSHAKE,
+                )?;
+                cipher.queue_msg(
+                    NoisePayloadBuilder::default()
+                        .firewall(Firewall::Open)
+                        .addresses4(None)
+                        .udx(None)
+                        .build()?
+                        .to_encoded_bytes()?
+                        .to_vec(),
+                );
+                cipher.receive_next(handshake.noise);
+                cipher.next_decrypted_message()?;
+                let noise = cipher
+                    .get_next_sendable_message()?
+                    .expect("a responder that has read the first message has a reply");
+                let reply = PeerHandshakePayloadBuilder::default()
+                    .mode(HandshakeSteps::Reply)
+                    .noise(noise)
+                    .build()?
+                    .to_encoded_bytes()?
+                    .to_vec();
+                server.respond(
+                    &request.request,
+                    Some(reply),
+                    Some(vec![]),
+                    &request.peer,
+                    request.socket,
+                )?;
+            }
+            Ok::<_, Error>(())
+        };
+
+        let handshake = client.peer_handshake(PeerHandshakeArgs::new(
+            server_keypair.public.clone(),
+            server_address,
+        ));
+        let outcome = tokio::select! {
+            result = serve => panic!("the stand-in server stopped: {result:?}"),
+            outcome = tokio::time::timeout(Duration::from_secs(5), handshake) => {
+                outcome.expect("the handshake should fail, not hang")
+            }
+        };
+        assert!(
+            matches!(&outcome, Err(Error::BadMsgFromPeer(why)) if why.contains("UDX")),
+            "expected a bad reply error, got {outcome:?}"
+        );
+        Ok(())
+    }
 
     /// The pool's sockets come from the config's factory, which is how a test puts them on the
     /// same simulated network as the main socket.

@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use dht_rpc::{Commit, DhtConfig, IdBytes, generic_hash};
+use dht_rpc::{DhtConfig, IdBytes, generic_hash};
 use futures::{SinkExt, StreamExt, join};
 use hypercore_handshake::CipherEvent;
 use hyperdht::{
@@ -132,7 +132,7 @@ await query.finished();
         .await?;
 
     // with RS do a lookup
-    let mut query = dht.lookup(topic.into(), Commit::No)?;
+    let mut query = dht.lookup(topic.into())?;
     let mut rs_lookup_keys = vec![];
     while let Some(Ok(msg)) = query.next().await {
         if let Some(msg) = msg {
@@ -200,7 +200,7 @@ outputJson([...pub_key]);
         .await?;
 
     let target = IdBytes(generic_hash(&pub_key));
-    let mut lery = dht.lookup(target, Commit::No)?;
+    let mut lery = dht.lookup(target)?;
 
     let mut some = false;
     while let Some(x) = lery.next().await {

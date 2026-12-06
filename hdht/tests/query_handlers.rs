@@ -4,7 +4,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use dht_rpc::{Commit, DhtConfig, IdBytes, generic_hash};
+use dht_rpc::{DhtConfig, IdBytes, generic_hash};
 use futures::StreamExt;
 use hyperdht::{Keypair, adht::Dht};
 use rusty_nodejs_repl::wait;
@@ -80,7 +80,7 @@ async fn rs_swarm_announce_lookup() -> Result<()> {
     announcer.announce(topic, keypair.clone(), vec![]).await?;
 
     // Looker does lookup
-    let mut lookup = looker.lookup(topic, Commit::No)?;
+    let mut lookup = looker.lookup(topic)?;
     let mut found_keys = vec![];
     while let Some(result) = lookup.next().await {
         if let Ok(Some(resp)) = result {
@@ -164,7 +164,7 @@ async fn rs_swarm_unannounce() -> Result<()> {
     announcer.announce(topic, keypair.clone(), vec![]).await?;
 
     // Step 2: Verify found via lookup
-    let mut lookup = looker.lookup(topic, Commit::No)?;
+    let mut lookup = looker.lookup(topic)?;
     let mut found_before = false;
     // Drain the whole query: nodes that hold no record still answer, and an empty answer
     // says nothing about the ones still to come.
@@ -181,7 +181,7 @@ async fn rs_swarm_unannounce() -> Result<()> {
     announcer.unannounce(topic, keypair.clone()).await?;
 
     // Step 4: Verify gone via lookup
-    let mut lookup = looker.lookup(topic, Commit::No)?;
+    let mut lookup = looker.lookup(topic)?;
     let mut found_after = false;
     while let Some(result) = lookup.next().await {
         if let Ok(Some(resp)) = result
