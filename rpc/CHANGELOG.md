@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sockets and timers were polled with only the current poller's waker, so a reply or resend
   deadline could wake a task that had already finished instead of the one waiting.
 - A reply arriving after its request timed out no longer hits a `todo!()`.
+- A request that cannot be encoded, which today means one to an IPv6 address, fails at once
+  with the encoding error instead of panicking the node. A query stops waiting on that peer.
+- A reply to a `FIND_NODE` or `DOWN_HINT` sent with `Rpc::request`, outside a query, no longer
+  panics the node; the request gets it, as in JS.
 
 ### Removed
 

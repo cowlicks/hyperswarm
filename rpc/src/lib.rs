@@ -1351,7 +1351,21 @@ impl RpcInner {
     fn inject_event(&mut self, event: IoHandlerEvent) -> Result<Option<RpcEvent>> {
         match event {
             IoHandlerEvent::OutResponse { .. } => {}
-            IoHandlerEvent::OutSocketErr { .. } => {}
+            IoHandlerEvent::OutMessageErr {
+                err,
+                unsent_request,
+            } => {
+                error!(error =? err, "could not send a message");
+                if let Some((request, query_id)) = unsent_request {
+                    // The query stops waiting on that peer, as for a timed-out request.
+                    if let Some(query) = query_id.and_then(|id| self.queries.get(&id)) {
+                        query.write().unwrap().on_timeout(&request);
+                    }
+                    if let Some(tx) = self.pending_requests.remove(&request.tid) {
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            }
             IoHandlerEvent::InRequest {
                 message,
                 peer,
@@ -1470,9 +1484,10 @@ impl RpcInner {
                         resp_data,
                     ))));
                 }
-                Command::Internal(_) => {
-                    todo!("I think this happens whene there is request that should be a query")
-                }
+                // Only a caller's own `Rpc::request` sends these outside a query, and it has
+                // the reply already, through `pending_requests` above. As in JS, a reply
+                // resolves its request and nothing more.
+                Command::Internal(InternalCommand::FindNode | InternalCommand::DownHint) => {}
             },
         }
     }

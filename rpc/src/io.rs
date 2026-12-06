@@ -702,14 +702,30 @@ impl IoHandler {
             MsgData::Reply(m) => trace!(name = self.name(), tid = m.tid, to=?socket, "TX:Reply"),
         }
         let stream = self.stream_mut(send_from).expect("checked above");
-        if let Err(e) = Sink::start_send(Pin::new(&mut *stream), (msg, socket)) {
-            error!(error =? e, "start_send error");
-            todo!()
-        }
-        _ = Sink::poll_flush(Pin::new(stream), cx);
-        if let Some(tx) = tx {
-            _ = tx.send(());
-        }
+        let out = match Sink::start_send(Pin::new(&mut *stream), (msg, socket)) {
+            Ok(()) => {
+                _ = Sink::poll_flush(Pin::new(stream), cx);
+                if let Some(tx) = tx {
+                    _ = tx.send(());
+                }
+                out
+            }
+            // The message could not be encoded. Only an address the wire format cannot carry
+            // (IPv6) does that, and only a caller can supply one: peers' addresses arrive
+            // already encoded as IPv4. Nothing was sent, so a request is not tracked for a
+            // resend; dropping `tx` fails whoever awaits a reply or relay being sent.
+            Err(err) => {
+                let unsent_request = match out {
+                    IoHandlerEvent::OutRequest { tid } => self.pending_recv.remove(&tid),
+                    _ => None,
+                };
+                IoHandlerEvent::OutMessageErr {
+                    err,
+                    unsent_request: unsent_request
+                        .map(|request| (request.message, request.query_id)),
+                }
+            }
+        };
 
         if !self.pending_send.is_empty() {
             cx.waker().wake_by_ref();
@@ -856,8 +872,12 @@ pub enum IoHandlerEvent {
         /// The socket it arrived on, which is where a reply goes by default.
         socket: SocketId,
     },
-    /// Error while sending a message
-    OutSocketErr { err: crate::Error },
+    /// A message could not be sent, because it could not be encoded. For a request, it and the
+    /// query it belongs to, if any; it is no longer tracked.
+    OutMessageErr {
+        err: crate::Error,
+        unsent_request: Option<(RequestMsgData, Option<QueryId>)>,
+    },
     /// A request was sent [`MAX_REQUEST_SENDS`] times without a reply
     RequestTimeout {
         message: RequestMsgData,
@@ -889,7 +909,7 @@ impl IoHandlerEvent {
             Ihe::OutRequest { .. } => "OutRequest",
             Ihe::InResponse(_) => "InResponse",
             Ihe::InRequest { .. } => "InRequest",
-            Ihe::OutSocketErr { .. } => "OutSocketErr",
+            Ihe::OutMessageErr { .. } => "OutMessageErr",
             Ihe::RequestTimeout { .. } => "RequestTimeout",
             Ihe::InMessageErr { .. } => "InMessageErr",
             Ihe::InSocketErr { .. } => "InSocketErr",
