@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Sockets besides the main one, for holepunching, where each connection talks from a socket
+  (and so a NAT mapping) of its own, as JS does with `opts.socket`:
+  - `SocketId` names a socket; `SocketId::MAIN` is the node's own. Incoming requests and
+    responses record the socket they arrived on, and `OutRequestBuilder::socket` picks the one
+    a request leaves from. A resend leaves from where the first send did.
+  - `Rpc::attach_socket` starts reading a socket and lets requests and replies leave from it;
+    `Rpc::detach_socket` stops, failing requests still waiting on it at once. Traffic on an
+    attached socket carries no node id and never reaches the routing table.
+  - `DhtConfig::socket_factory` (a `SocketFactory`) makes the sockets a pool hands out.
+  - `Rpc::poll_holepunch` yields the holepunch datagrams (one byte or less, as in JS) that
+    arrive on an attached socket. `MessageDataStream` yields them as `Incoming::Holepunch`
+    instead of failing to decode them; on the main socket they are dropped, as in JS.
+  - `WeakRpc`, from `Rpc::downgrade`, so a holder of a socket does not keep the node alive.
+- `Rpc::relay`, the equivalent of JS's `req.relay`: forwards a request once, keeping its tid,
+  command and target, without tracking it.
+- `OutRequestBuilder::send_once` gives up after one send instead of three, like JS's
+  `retry: false`.
+- Firewall state, as in JS: a node is firewalled until a check clears it, and only then takes
+  up an id. `Rpc::is_firewalled`, `Rpc::clear_firewalled`, `DhtConfig::set_firewalled`, and
+  `DhtConfig::assume_firewalled` to skip the check. `DhtConfig::set_address` marks a node
+  reachable, as JS's bootstrapper does.
+- `DhtConfig::no_local_connection`, read by hyperdht, turns off connecting to peers behind the
+  same NAT over their private addresses (JS's `localConnection: false`).
+- `Rpc::nodes_by_recency`, `Rpc::bootstrap_nodes` and `Rpc::own_address`.
+- `MsgData`, `Incoming` and `MessageDataStream` are exported, so the type `DhtConfig::socket`
+  holds can be named and a node run on a socket the caller built, such as one on a simulated
+  network.
+
 ### Changed
 
 - Breaking: `Error` variants no longer end in `Error`: `CompactEncodingError`, `IoError`,
@@ -19,11 +47,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LibSodiumGenericHash`, `RpcDhtBuilder`, `Recv`, `AddrParse`, `RequestChannelSend` and
   `RequestBuilder`.
 - Breaking: `IdBytes::to_vec` takes `self` by value, since `IdBytes` is `Copy`.
-- Breaking: `Rpc::poll_holepunch` takes `cx: &Context` instead of `&mut Context`; it only
-  registers the waker. Callers holding a `&mut Context` pass it unchanged.
+- Breaking: `Rpc::respond` takes the `SocketId` to reply from; pass the request's `socket`.
+- Breaking: `MessageDataStream::defualt_bind` is renamed `default_bind`, and binds `0.0.0.0:0`
+  instead of `127.0.0.1:0`, as JS does. Linux refuses to send from a loopback-bound socket to a
+  public address, so a node not given a socket could reach no public bootstrap node or peer.
+  Loopback tests that hand a node's address to others should bind `127.0.0.1:0` explicitly.
+- Unanswered requests are resent every second and time out after the third send, as in JS's
+  `io.js`. The waiting future gets `Error::Timeout`, a query marks the node failed, and the node
+  leaves the routing table. Before, nothing timed a request out, and each dead node stalled a
+  query for 10 s.
+- Requires `udx` 0.3.
 - Clippy now lints the public API too (`avoid-breaking-exported-api = false` in `.clippy.toml`).
 
+### Fixed
+
+- A relay forwarded a handshake as a tracked request and resent it every second, so the server
+  built a second connection for it whose close later ended the real one; live replication
+  through a relay died about 15 s in. Both hops now use `Rpc::relay`.
+- `MessageDataStream` woke itself on every `Pending`, keeping every idle node at 100% of a core
+  or more.
+- A pending request future discarded the node's queued events while driving it, so an incoming
+  `RpcEvent::CustomRequest` could be lost while any request was in flight.
+- Sockets and timers were polled with only the current poller's waker, so a reply or resend
+  deadline could wake a task that had already finished instead of the one waiting.
+- A reply arriving after its request timed out no longer hits a `todo!()`.
+
 ### Removed
+
+- Breaking: `Rpc::request2` and `OutRequestBuilder::from_request`; use `Rpc::relay`.
+- The unused `prost-build` build-dependency.
 
 
 
