@@ -7,21 +7,11 @@ use std::{
 
 use closest::ClosestPeersIter;
 use fnv::FnvHashMap;
-use futures::{
-    channel::mpsc::{self},
-    task::Poll,
-};
+use futures::task::Poll;
 use tracing::{debug, instrument, trace, warn};
 use wasm_timer::Instant;
 
-use crate::{
-    IdBytes, PeerId,
-    commit::{Commit, CommitEvent},
-    constants::DEFAULT_COMMIT_CHANNEL_SIZE,
-    io::InResponse,
-    kbucket::K_VALUE,
-    message::RequestMsgData,
-};
+use crate::{IdBytes, PeerId, io::InResponse, kbucket::K_VALUE, message::RequestMsgData};
 
 mod closest;
 mod peers;
@@ -111,7 +101,6 @@ impl QueryPool {
             target,
             None,
             bootstrap,
-            Commit::No,
         )
     }
 
@@ -123,7 +112,6 @@ impl QueryPool {
         target: IdBytes,
         value: Option<Vec<u8>>,
         bootstrap: Vec<Peer>,
-        commit: Commit,
     ) -> QueryId {
         let id = self.next_query_id();
         debug!(
@@ -141,7 +129,6 @@ impl QueryPool {
             value,
             peers,
             bootstrap,
-            commit,
             self.config.closest_peers_iter_config.clone(),
         );
         self.queries.insert(id, Arc::new(RwLock::new(query)));
@@ -175,12 +162,7 @@ impl QueryPool {
             w_query.stats.start = w_query.stats.start.or(Some(now));
             match w_query.poll(now) {
                 Poll::Ready(Some(ev)) => {
-                    match ev {
-                        QueryEvent::Commit(cev) => {
-                            return QueryPoolEvent::Commit((query.clone(), cev));
-                        }
-                        qev => waiting = Some((qev, query_id)),
-                    }
+                    waiting = Some((ev, query_id));
                     break;
                 }
                 Poll::Ready(None) => {
@@ -230,8 +212,6 @@ pub enum QueryPoolEvent {
     /// At least one query is waiting for results. `Some(request)` indicates
     /// that a new request is now being waited on.
     Waiting(Option<(Arc<RwLock<Query>>, QueryEvent)>),
-    /// A query is ready to commit
-    Commit((Arc<RwLock<Query>>, CommitEvent)),
     /// A query has finished.
     Finished(Arc<RwLock<Query>>),
     /// A query has timed out.
@@ -252,9 +232,8 @@ pub struct Query {
     pub value: Option<Vec<u8>>,
     /// The inner query state.
     inner: QueryTable,
-    /// Whether to send commits when query completes
-    pub commit: Commit,
-    /// Closest replies are store for commiting data
+    /// The closest nodes' replies. A caller that commits after the query, such as hyperdht's
+    /// announce, sends its requests to these, with their tokens.
     pub closest_replies: Vec<Arc<InResponse>>,
 }
 
@@ -269,7 +248,6 @@ impl Query {
         value: Option<Vec<u8>>,
         peers: Vec<PeerId>,
         bootstrap: Vec<Peer>,
-        commit: Commit,
         closest_peers_iter_config: ClosestPeersIterConfig,
     ) -> Self {
         Self {
@@ -284,7 +262,6 @@ impl Query {
             stats: QueryStats::empty(),
             value,
             inner: QueryTable::new(local_id, target, peers),
-            commit,
             closest_replies: vec![],
         }
     }
@@ -330,72 +307,46 @@ impl Query {
 
     /// A request this query sent went unanswered.
     pub(crate) fn on_timeout(&mut self, request: &RequestMsgData) {
-        use crate::Progress as P;
-        use Commit as C;
-
-        match &mut self.commit {
-            // JS counts a commit request that timed out as settled, so the commit can finish.
-            C::Auto(prog @ (P::AwaitingReplies(_) | P::Sending(_)))
-            | C::Custom(prog @ (P::AwaitingReplies(_) | P::Sending(_))) => {
-                prog.recieved_tid(request.tid);
-            }
-            _ => {
-                self.stats.failure += 1;
-                for (p, state) in self.inner.peers_mut() {
-                    if p.addr == request.to.addr {
-                        *state = PeerState::Failed;
-                        break;
-                    }
-                }
-                self.peer_iter.on_failure(&request.to);
+        self.stats.failure += 1;
+        for (p, state) in self.inner.peers_mut() {
+            if p.addr == request.to.addr {
+                *state = PeerState::Failed;
+                break;
             }
         }
+        self.peer_iter.on_failure(&request.to);
     }
 
     /// Received a response to a requested driven by this query.
     #[instrument(skip(self, data))]
     pub(crate) fn inject_response(&mut self, data: Arc<InResponse>) -> Option<Arc<InResponse>> {
-        use crate::Progress as P;
-        use Commit as C;
+        self.maybe_update_closest_replies(&data);
+        let remote = data
+            .response
+            .id
+            .map(|id| PeerId::new(data.peer.addr, IdBytes::from(id)));
 
-        match &mut self.commit {
-            // Commit is in progress
-            C::Auto(prog @ (P::AwaitingReplies(_) | P::Sending(_)))
-            | C::Custom(prog @ (P::AwaitingReplies(_) | P::Sending(_))) => {
-                warn!("recieved a response! for tid {}", data.response.tid);
-                prog.recieved_tid(data.response.tid);
+        if data.response.is_error() {
+            warn!(error = data.response.error, "Error in peer response");
+            self.stats.failure += 1;
+            self.peer_iter.on_failure(&data.peer);
+            if let Some(ref remote) = remote
+                && let Some(state) = self.inner.peers_mut().get_mut(remote)
+            {
+                *state = PeerState::Failed;
             }
-            // Before commit
-            _ => {
-                self.maybe_update_closest_replies(&data);
-                let remote = data
-                    .response
-                    .id
-                    .map(|id| PeerId::new(data.peer.addr, IdBytes::from(id)));
+            return None;
+        }
 
-                if data.response.is_error() {
-                    warn!(error = data.response.error, "Error in peer response");
-                    self.stats.failure += 1;
-                    self.peer_iter.on_failure(&data.peer);
-                    if let Some(ref remote) = remote
-                        && let Some(state) = self.inner.peers_mut().get_mut(remote)
-                    {
-                        *state = PeerState::Failed;
-                    }
-                    return None;
-                }
+        self.stats.success += 1;
+        self.peer_iter
+            .on_success(&data.peer, &data.response.closer_nodes);
 
-                self.stats.success += 1;
-                self.peer_iter
-                    .on_success(&data.peer, &data.response.closer_nodes);
-
-                if let Some(token) = &data.response.token
-                    && let Some(remote) = remote
-                {
-                    self.inner
-                        .add_verified(remote, token.to_vec(), Some(data.response.to.addr));
-                }
-            }
+        if let Some(token) = &data.response.token
+            && let Some(remote) = remote
+        {
+            self.inner
+                .add_verified(remote, token.to_vec(), Some(data.response.to.addr));
         }
 
         Some(data)
@@ -425,13 +376,7 @@ impl Query {
             PeersIterState::Finished => {}
         };
 
-        let out = match poll_commit(&mut self.commit, self.id) {
-            Poll::Ready(op) => Poll::Ready(op.map(QueryEvent::Commit)),
-            Poll::Pending => Poll::Pending,
-        };
-
-        trace!("Query::poll result {out:?}");
-        out
+        Poll::Ready(None)
     }
 
     /// Create the final result from the query
@@ -446,51 +391,8 @@ impl Query {
     }
 }
 
-/// NB this is not idempotent
-#[instrument(skip_all)]
-fn poll_commit(commit: &mut Commit, query_id: QueryId) -> Poll<Option<CommitEvent>> {
-    use crate::Progress as P;
-    use Commit as C;
-    trace!("polling commit: {commit:?}");
-    match commit {
-        C::No | C::Auto(P::Done) | C::Custom(P::Done) => Poll::Ready(None),
-        C::Auto(P::BeforeStart) => {
-            let (tx, rx) = mpsc::channel(DEFAULT_COMMIT_CHANNEL_SIZE);
-            *commit = C::Auto(P::Sending((rx, Default::default())));
-            // RpcDht should recieve this and send the query messages
-            Poll::Ready(Some(CommitEvent::AutoStart((tx, query_id))))
-        }
-        C::Custom(P::BeforeStart) => {
-            let (tx, rx) = mpsc::channel(DEFAULT_COMMIT_CHANNEL_SIZE);
-            *commit = C::Custom(P::Sending((rx, Default::default())));
-            Poll::Ready(Some(CommitEvent::CustomStart((tx, query_id))))
-        }
-        C::Auto(P::Sending(_)) => Poll::Pending,
-        C::Custom(P::Sending((rx, _tids))) => {
-            let mut out = vec![];
-            while let Ok(e) = rx.try_recv() {
-                out.push(e)
-            }
-            if !out.is_empty() {
-                let sending_done = CommitEvent::SendRequests((out, query_id));
-                return Poll::Ready(Some(sending_done));
-            }
-            Poll::Pending
-        }
-        C::Custom(P::AwaitingReplies(ids_waiting_on)) => {
-            debug!("Custom still waiting on [{}] replies", ids_waiting_on.len());
-            Poll::Pending
-        }
-        C::Auto(P::AwaitingReplies(ids_waiting_on)) => {
-            debug!("Auto still waiting on [{}] replies", ids_waiting_on.len());
-            Poll::Pending
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum QueryEvent {
-    Commit(CommitEvent),
     Query {
         peer: Peer,
         command: Command,
@@ -717,7 +619,6 @@ mod closest_replies_test {
             None,
             vec![],
             vec![],
-            Commit::No,
             ClosestPeersIterConfig::default(),
         )
     }

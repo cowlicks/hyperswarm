@@ -12,7 +12,6 @@
 )]
 
 mod cenc;
-mod commit;
 mod constants;
 mod io;
 mod kbucket;
@@ -31,7 +30,6 @@ struct ReadmeDoctests;
 
 pub use crate::{
     cenc::{generic_hash, id_from_address},
-    commit::Commit,
     io::{InResponse, OutRequestBuilder, SocketId},
     message::{MsgData, ReplyMsgData, RequestMsgData, RequestMsgDataInner},
     periodic_job::PeriodicJob,
@@ -51,11 +49,10 @@ use futures::{Stream, channel::mpsc};
 use std::{
     array::TryFromSliceError,
     borrow::Borrow,
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     convert::{TryFrom, TryInto},
     fmt::Display,
     future::Future,
-    iter::FromIterator,
     net::{AddrParseError, SocketAddr, SocketAddrV4, ToSocketAddrs},
     pin::Pin,
     str::FromStr,
@@ -73,7 +70,6 @@ use rand::{
 
 use crate::{
     cenc::validate_id,
-    commit::{CommitMessage, Progress},
     kbucket::{
         Distance, Entry, EntryView, InsertResult, K_VALUE, KBucketsTable, NodeStatus, distance,
     },
@@ -728,7 +724,6 @@ pub struct QueryArgs {
     command: Command,
     target: IdBytes,
     value: Option<Vec<u8>>,
-    commit: Option<Commit>,
     closest_nodes: Option<Vec<Peer>>,
 }
 
@@ -738,16 +733,11 @@ impl QueryArgs {
             command,
             target,
             value: None,
-            commit: None,
             closest_nodes: None,
         }
     }
     pub fn value(mut self, value: Vec<u8>) -> Self {
         self.value = Some(value);
-        self
-    }
-    pub fn commit(mut self, value: Commit) -> Self {
-        self.commit = Some(value);
         self
     }
     pub fn closest_nodes(mut self, value: Vec<Peer>) -> Self {
@@ -1088,68 +1078,6 @@ impl RpcInner {
             }
 
             match pin.queries.poll(now, fan_out.clone()) {
-                QueryPoolEvent::Commit((query, cev)) => {
-                    use commit::{Commit as C, CommitEvent as E, Progress as P};
-                    // TODO add all commit handlers
-                    match cev {
-                        E::AutoStart((_, _)) => {
-                            let tids = pin.default_commit(&query);
-                            query.write().unwrap().commit =
-                                C::Auto(P::AwaitingReplies(BTreeSet::from_iter(tids)))
-                        }
-                        E::CustomStart((tx_commit_messages, _)) => {
-                            pin.queued_events.push_back(RpcEvent::ReadyToCommit {
-                                query,
-                                tx_commit_messages,
-                            });
-                        }
-                        E::SendRequests((commits, _)) => {
-                            for msg in commits {
-                                match msg {
-                                    CommitMessage::Send(cr) => {
-                                        let (_, tid) = pin.io.request(
-                                            cr.command,
-                                            cr.target,
-                                            cr.value,
-                                            cr.peer.into(),
-                                            Some(cr.query_id),
-                                            Some(cr.token),
-                                        );
-                                        if let C::Custom(prog @ P::Sending(_)) =
-                                            &mut query.write().unwrap().commit
-                                        {
-                                            prog.sent_tid(tid);
-                                        }
-                                    }
-                                    CommitMessage::Done => {
-                                        match &mut query.write().unwrap().commit {
-                                            C::Custom(prog @ P::Sending(_)) => {
-                                                // Done should only be emitted last. Any
-                                                // further rquests sent with `Send` are
-                                                // dropped
-                                                prog.transition_to_awaiting();
-                                                if prog.all_replies_recieved() {
-                                                    // if we'd already recieved all replies,
-                                                    // we're done
-                                                    *prog = Progress::Done;
-                                                }
-                                            }
-                                            _ => {
-                                                // We expect that only `Custom` sends
-                                                // SendRequests. and only sends Done while
-                                                // in `Sending`
-                                                todo!()
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        E::Done => {
-                            todo!("Commit Done!")
-                        }
-                    }
-                }
                 QueryPoolEvent::Waiting(Some((query, event))) => {
                     let id = query.read().unwrap().id();
                     pin.inject_query_event(id, event);
@@ -1377,16 +1305,8 @@ impl RpcInner {
             .closest_nodes
             .unwrap_or_else(|| self.bootstrap_nodes.iter().map(Peer::from).collect());
 
-        let commit = args.commit.unwrap_or(Commit::No);
-
-        self.queries.add_stream(
-            args.command,
-            peers,
-            args.target,
-            args.value,
-            bootstrap,
-            commit,
-        )
+        self.queries
+            .add_stream(args.command, peers, args.target, args.value, bootstrap)
     }
 
     pub fn request(&mut self, req: OutRequestBuilder) -> Tid {
@@ -1889,25 +1809,6 @@ impl RpcInner {
         self.enque_stream_event(RpcEvent::ResponseResult(Ok(ResponseOk::Pong(peer))));
     }
 
-    fn default_commit(&mut self, query: &Arc<RwLock<Query>>) -> Vec<Tid> {
-        let q = query.read().unwrap();
-        q.closest_replies
-            .iter()
-            .map(|rep| {
-                self.io
-                    .request(
-                        q.cmd,
-                        Some(q.peer_iter.target),
-                        q.value.clone(),
-                        rep.peer.clone(),
-                        Some(q.id),
-                        rep.response.token,
-                    )
-                    .1
-            })
-            .collect()
-    }
-
     /// Delegate new query event to the io handler
     fn inject_query_event(&mut self, id: QueryId, event: QueryEvent) {
         match event {
@@ -1929,9 +1830,6 @@ impl RpcInner {
                     "TODO Idk what to do with QueryEvent::MissingRoundtripToken
 peer: {peer:?}"
                 )
-            }
-            QueryEvent::Commit(_) => {
-                todo!()
             }
         }
     }
@@ -2073,12 +1971,6 @@ pub enum RpcEvent {
     /// Emitted when bootstrapping is complete
     Bootstrapped(Arc<Bootstrapped>),
 
-    /// Only emitted when Query is made with Commit::Custom
-    ReadyToCommit {
-        /// The query we are commiting for
-        query: Arc<RwLock<Query>>,
-        tx_commit_messages: mpsc::Sender<CommitMessage>,
-    },
     /// A completed query.
     ///
     /// No more responses are expected for this query

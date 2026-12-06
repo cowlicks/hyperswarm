@@ -75,6 +75,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - Breaking: `Rpc::request2` and `OutRequestBuilder::from_request`; use `Rpc::relay`.
+- Breaking: the `Commit` enum, `QueryArgs::commit` and `RpcEvent::ReadyToCommit`, with the
+  internal commit state machine behind them. Nothing committed through them, and their paths
+  ended in `todo!()`. To commit after a query, send requests to its result's
+  `closest_replies`, as hyperdht's announce does.
 - The unused `prost-build` build-dependency.
 
 
