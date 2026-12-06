@@ -40,6 +40,8 @@ version = "0.3.0"
 
 [dev-dependencies]
 async-process = "2.2.1"
+# `#[tokio::main]` in the README's example.
+tokio = { version = "1.41.0", features = ["macros"] }
 # Simulated NATs, for testing what a socket learns about the NAT it is behind.
 tapnat = { path = "../../tapnat" }
 serde = "1.0.217"

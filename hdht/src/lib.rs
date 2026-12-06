@@ -43,6 +43,11 @@ mod server;
 mod server_holepunch;
 mod socket_pool;
 
+/// The README's examples, compiled and run as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub mod adht;
 pub mod announcer;
 
