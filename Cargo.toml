@@ -14,7 +14,3 @@ resolver = "2"
 # the two would not be the same type. Drop it once udx is released.
 [patch.crates-io]
 udx = { path = "../async-udx" }
-# Unreleased: IO error context, and an initiator with a caller's keypair
-# (`Cipher::new_dht_init_from_private`, used by hyperdht's `connect_with_keypair`). Drop once
-# hypercore_handshake is released.
-hypercore_handshake = { path = "../handshake" }

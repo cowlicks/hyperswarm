@@ -55,7 +55,7 @@ features = [ "serde" , "integration_utils"]
 version = "0.5"
 
 [dependencies.hypercore_handshake]
-version = "0.6.0"
+version = "0.7.0"
 
 [dependencies.uint24le_framing]
 version = "0.2.1"
