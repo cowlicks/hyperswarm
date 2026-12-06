@@ -1057,3 +1057,227 @@ outputJson([...pub_key]);
 
     Ok(())
 }
+
+/// A node on loopback that takes itself to be reachable, so its handshakes say `Open` and a
+/// connection is dialled directly, keeping holepunching out of the relay tests below.
+fn reachable_on_loopback(bs_addr: SocketAddr) -> Result<DhtConfig> {
+    Ok(DhtConfig::default()
+        .add_bootstrap_node(bs_addr)
+        .set_firewalled(false)
+        .bind("127.0.0.1:0")?)
+}
+
+/// A JS testnet node's address, counting back from the last node.
+async fn js_node_address(tn: &mut Testnet, from_last: usize) -> Result<SocketAddr> {
+    let address: String = tn
+        .repl
+        .json_run(format!(
+            "
+{{
+    const {{ host, port }} = testnet.nodes[testnet.nodes.length - {from_last}].remoteAddress();
+    outputJson(`${{host}}:${{port}}`);
+}}
+"
+        ))
+        .await?;
+    Ok(address.parse()?)
+}
+
+/// rust client -> js relay -> js second relay -> rust server.
+///
+/// The client names the second relay as `relay_address`, so the first relay forwards the
+/// handshake there as FROM_RELAY instead of to the server. The second relay knows the server
+/// from its announce and forwards it as FROM_SECOND_RELAY, which only the Rust server can
+/// answer: through the first relay, which holds the client's request. If the server answered
+/// through the second relay instead, the client would reject the reply as coming from a node
+/// it did not ask, and the handshake would time out.
+#[tokio::test]
+async fn rsjsjsrs_second_relay_connection_flow() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.get_node_i_address(1).await?;
+    let server = Dht::with_config(reachable_on_loopback(bs_addr)?).await?;
+    let client = Dht::with_config(reachable_on_loopback(bs_addr)?).await?;
+    server.bootstrap().await?;
+    client.bootstrap().await?;
+
+    let server_keypair = Keypair::default();
+    let mut server_listener = server.listen(server_keypair.clone());
+    // The listener announces, and answers handshakes, only while polled.
+    let server_task = tokio::spawn(async move {
+        let mut conn = server_listener.next().await.unwrap().unwrap();
+        let Some(CipherEvent::Message(from_client)) = conn.next().await else {
+            panic!("expected a message from the client");
+        };
+        assert_eq!(from_client, b"hello from client");
+        conn.send(b"hello from server".to_vec()).await.unwrap();
+        // Keep the connection open until the client has read the answer.
+        conn.next().await;
+    });
+    let first_relay = js_node_address(&mut tn, 2).await?;
+    // The second relay only forwards to a server that announced to it, and the announce runs
+    // in the background, so wait for some JS node besides the first relay to hold the route,
+    // and make that node the second relay.
+    let second_relay: String = tn
+        .repl
+        .json_run(format!(
+            "
+{{
+    const target = Buffer.alloc(32);
+    require('sodium-universal').crypto_generichash(target, Buffer.from({:?}));
+    const first_relay = testnet.nodes[testnet.nodes.length - 2];
+    let second_relay;
+    while (!(second_relay = testnet.nodes.find(node => node !== first_relay && node._router.get(target)))) {{
+        await new Promise(r => setTimeout(r, 50));
+    }}
+    const {{ host, port }} = second_relay.remoteAddress();
+    outputJson(`${{host}}:${{port}}`);
+}}
+",
+            server_keypair.public.to_vec()
+        ))
+        .await?;
+    let second_relay: SocketAddr = second_relay.parse()?;
+    let mut client_conn = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.peer_handshake(
+            PeerHandshakeArgs::new(server_keypair.public, first_relay).relay_address(second_relay),
+        ),
+    )
+    .await
+    .expect("the handshake through two relays should complete")?;
+
+    client_conn.send(b"hello from client".into()).await?;
+    let CipherEvent::Message(msg) = client_conn.next().await.unwrap() else {
+        panic!("expected a message from the server");
+    };
+    assert_eq!(msg.as_slice(), b"hello from server");
+    drop(client_conn);
+    server_task.abort();
+    Ok(())
+}
+
+/// rust client -> rust relay -> rust second relay -> js server.
+///
+/// As above with the roles swapped: the Rust second relay, which knows the JS server from its
+/// announce, forwards the handshake as FROM_SECOND_RELAY, and the JS server answers through the
+/// Rust first relay, which replies to the client.
+#[tokio::test]
+async fn rsrsrsjs_second_relay_connection_flow() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.get_node_i_address(1).await?;
+    let mut first_relay = Dht::with_config(reachable_on_loopback(bs_addr)?).await?;
+    let mut second_relay = Dht::with_config(reachable_on_loopback(bs_addr)?).await?;
+    let client = Dht::with_config(reachable_on_loopback(bs_addr)?).await?;
+    first_relay.bootstrap().await?;
+    second_relay.bootstrap().await?;
+    client.bootstrap().await?;
+    let first_relay_addr = first_relay.local_addr()?;
+    let second_relay_addr = second_relay.local_addr()?;
+    let (first_relay_handle, second_relay_handle) = (first_relay.clone(), second_relay.clone());
+
+    // Relays only forward while polled. Polled from the start, so the second relay is there to
+    // take the JS server's announce.
+    let relays = tokio::spawn(async move {
+        loop {
+            select! {
+                _ = first_relay.next() => {}
+                _ = second_relay.next() => {}
+            }
+        }
+    });
+
+    // The JS server's announce only reaches nodes already in JS routing tables, and the second
+    // relay gets there only after settling on an id and bootstrapping again, in the background.
+    // Wait for that, so the announce can give it a route.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let id = second_relay_handle.id().0.to_vec();
+            let known: bool = tn
+                .repl
+                .json_run(format!(
+                    "outputJson(testnet.nodes.some(node => node.table.has(Buffer.from({id:?}))))"
+                ))
+                .await?;
+            if known {
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the second relay should join the JS nodes' routing tables")
+    .map_err(|e| e.to_string())?;
+
+    // The JS server announces once it listens, which is how the second relay learns its route.
+    // JS announces only to the 3 nodes closest to the key (`pickBest` in `announcer.js`), so
+    // pick a keypair whose key the second relay is closer to than any other node.
+    let rust_ids = [
+        first_relay_handle.id().0.to_vec(),
+        second_relay_handle.id().0.to_vec(),
+        client.id().0.to_vec(),
+    ];
+    let pub_key: [u8; 32] = tn
+        .repl
+        .json_run(format!(
+            "
+{{
+    const sodium = require('sodium-universal');
+    const second_relay_id = Buffer.from({second:?});
+    const ids = [
+        ...testnet.nodes.map(node => node.id).filter(Boolean),
+        ...{rust:?}.map(id => Buffer.from(id)),
+    ].filter(id => !id.equals(second_relay_id));
+    const closer = (target, a, b) => {{
+        for (let i = 0; i < 32; i++) {{
+            const da = a[i] ^ target[i], db = b[i] ^ target[i];
+            if (da !== db) return da < db;
+        }}
+        return false;
+    }};
+    const target = Buffer.alloc(32);
+    let key_pair;
+    do {{
+        key_pair = require('hyperdht').keyPair();
+        sodium.crypto_generichash(target, key_pair.publicKey);
+    }} while (ids.some(id => closer(target, id, second_relay_id)));
+
+    server_rx_data = deferred();
+    server = testnet.nodes[testnet.nodes.length - 1].createServer();
+    await server.listen(key_pair);
+    server.on('connection', socket => {{
+        socket.on('data', (data) => {{
+            server_rx_data.resolve(data.toString());
+            SOCKET = socket;
+        }});
+    }});
+    outputJson([...key_pair.publicKey]);
+}}
+",
+            second = rust_ids[1],
+            rust = rust_ids,
+        ))
+        .await?;
+
+    let mut client_conn = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.peer_handshake(
+            PeerHandshakeArgs::new(PublicKey::from(pub_key), first_relay_addr)
+                .relay_address(second_relay_addr),
+        ),
+    )
+    .await
+    .expect("the handshake through two relays should complete")?;
+
+    client_conn.send(b"hello from client".into()).await?;
+    let server_rx_data: String = tn.repl.get_name("server_rx_data").await?;
+    assert_eq!(server_rx_data, "hello from client");
+    tn.repl
+        .run("await SOCKET.write(Buffer.from('from js'))")
+        .await?;
+    let CipherEvent::Message(msg) = client_conn.next().await.unwrap() else {
+        panic!("expected a message from the server");
+    };
+    assert_eq!(msg.as_slice(), b"from js");
+    relays.abort();
+    Ok(())
+}

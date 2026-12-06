@@ -798,8 +798,17 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         Ok(())
     }
 
-    /// Handle PeerHandshake when we are a relay.
-    /// Relay doesn't create a UDX connection. Just pass message around to the server.
+    /// Handle a PEER_HANDSHAKE for a key we do not listen on: pass it along toward the server,
+    /// or the server's answer back toward the client. A relay makes no connection of its own.
+    /// Port of the relay half of `onpeerhandshake` (`js/hyperdht/lib/router.js`).
+    ///
+    /// A handshake normally takes one relay: the client sends FROM_CLIENT to a node that knows
+    /// the server, which forwards it as FROM_RELAY, and the server answers FROM_SERVER back
+    /// through that node (`js/hyperdht/docs/handshake.md`). A second relay only comes in when
+    /// the FROM_RELAY lands on a node that is not the server: one the client named in
+    /// `relay_address`, or whose route for the key points on. That node forwards it as
+    /// FROM_SECOND_RELAY, and the server answers through the first relay, which holds the
+    /// client's request. JS's own client never sets `relay_address`, so this is rare.
     pub fn on_peer_handshake_as_relay(
         &self,
         request: &RequestMsgData,
@@ -809,29 +818,64 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
     ) -> Result<()> {
         match php.mode {
             HandshakeSteps::FromClient => {
-                // TODO: Forward as FROM_RELAY to relay address
-                // (Implement later - not in this PR)
                 self.on_peer_handshake_as_relay_from_client(request, from_peer, php, socket)
             }
             HandshakeSteps::FromRelay => {
-                // TODO: Forward as FROM_SECOND_RELAY
-                // (Implement later - not in this PR)
-                todo!("relay FROM_RELAY")
+                self.on_peer_handshake_as_second_relay(request, from_peer, php, socket);
+                Ok(())
             }
             HandshakeSteps::FromServer => {
                 self.on_peer_handshake_as_relay_from_server(request, from_peer, php, socket)
             }
-            HandshakeSteps::FromSecondRelay => {
-                // (Implement later - not in this PR)
-                todo!("relay FROM_SECOND_RELAY")
-            }
-            HandshakeSteps::Reply => {
-                // Relay should never receive Reply mode
-                Err(Error::PeerHandshakeFailed(
-                    "TODO relay received unexpected Reply".into(),
-                ))
+            // Only a server is sent these: a second relay's forward, or a reply sent to us as if
+            // it were a request. JS drops both without an answer.
+            mode @ (HandshakeSteps::FromSecondRelay | HandshakeSteps::Reply) => {
+                debug!(?mode, from = %from_peer.addr, "dropped a PEER_HANDSHAKE for a key we do not listen on");
+                Ok(())
             }
         }
+    }
+
+    /// A handshake another relay forwarded to us, for a server that announced through us: pass
+    /// it on as FROM_SECOND_RELAY, naming the first relay so the server answers through it.
+    /// Dropped when no server announced through us, as JS drops it.
+    fn on_peer_handshake_as_second_relay(
+        &self,
+        request: &RequestMsgData,
+        from_peer: &Peer,
+        php: PeerHandshakePayload,
+        socket: SocketId,
+    ) {
+        let Some(server_relay) = request
+            .target
+            .and_then(|target| self.peer_router.get(&IdBytes(target)))
+            .map(|entry| entry.relay)
+        else {
+            debug!(from = %from_peer.addr, "dropped a FROM_RELAY PEER_HANDSHAKE for a key no server announced through us");
+            return;
+        };
+        let SocketAddr::V4(first_relay) = from_peer.addr else {
+            debug!("dropped a FROM_RELAY PEER_HANDSHAKE from an IPv6 address");
+            return;
+        };
+        let forward = match PeerHandshakePayloadBuilder::default()
+            .mode(HandshakeSteps::FromSecondRelay)
+            .noise(php.noise)
+            .peer_address(php.peer_address)
+            .relay_address(Some(first_relay))
+            .build()
+            .map_err(Error::from)
+            .and_then(|payload| Ok(payload.to_encoded_bytes()?))
+        {
+            Ok(forward) => forward,
+            Err(error) => {
+                debug!(%error, "dropped a FROM_RELAY PEER_HANDSHAKE that could not be re-encoded");
+                return;
+            }
+        };
+        // Sent once, as the first relay's forward was.
+        self.rpc
+            .relay(request, forward.to_vec(), &Peer::from(server_relay), socket);
     }
 
     /// Handle PeerHandshake with mode = FromClient when we are a relay.
@@ -1097,6 +1141,12 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
             return self.on_peer_handshake_as_relay(request, from_peer, php, socket);
         };
         info!("Server RX PEER_HANDSHAKE mode = {:?}", php.mode);
+        // A second relay's forward is answered through the first relay, so one that names none
+        // cannot be answered at all. JS drops it.
+        if php.mode == HandshakeSteps::FromSecondRelay && php.relay_address.is_none() {
+            debug!(from = %from_peer.addr, "dropped a FROM_SECOND_RELAY PEER_HANDSHAKE naming no relay to answer through");
+            return Ok(());
+        }
         let keypair = listener.keypair.clone();
         let tx = listener.connections.clone();
         let relays = listener.relays.clone();
@@ -1175,10 +1225,10 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
 
         let destination = match php.mode {
             HandshakeSteps::FromClient => from_peer.addr,
-            HandshakeSteps::FromRelay => php
+            HandshakeSteps::FromRelay | HandshakeSteps::FromSecondRelay => php
                 .peer_address
                 .ok_or_else(|| {
-                    Error::PeerHandshakeFailed("FROM_RELAY missing peer_address".into())
+                    Error::PeerHandshakeFailed(format!("{:?} missing peer_address", php.mode))
                 })?
                 .into(),
             other => {
@@ -1193,7 +1243,10 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
         // the connection waits half-open in a table the main socket shares.
         if let Some(id) = holepunch_id
             && remote_payload.firewall != Firewall::Open
-            && php.mode == HandshakeSteps::FromRelay
+            && matches!(
+                php.mode,
+                HandshakeSteps::FromRelay | HandshakeSteps::FromSecondRelay
+            )
         {
             debug!(id, from = %from_peer.addr, udx_local_id, udx_remote_id, "server: holepunching for PEER_HANDSHAKE");
             let pending = self.new_pending_holepunch(
@@ -1243,7 +1296,8 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
     }
 
     /// Send a server's handshake reply back the way the handshake came: straight to the client,
-    /// or through the relay that forwarded it. Resolves once it has been sent.
+    /// or through the relay the client reached first, which answers the client. Resolves once
+    /// it has been sent.
     fn send_handshake_reply(
         &self,
         request: &RequestMsgData,
@@ -1275,6 +1329,23 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                     .build()?
                     .to_encoded_bytes()?;
                 Ok(self.rpc.relay(request, reply.to_vec(), from_peer, socket))
+            }
+            HandshakeSteps::FromSecondRelay => {
+                let first_relay = php.relay_address.ok_or_else(|| {
+                    Error::PeerHandshakeFailed("FROM_SECOND_RELAY missing relay_address".into())
+                })?;
+                let reply = PeerHandshakePayloadBuilder::default()
+                    .mode(HandshakeSteps::FromServer)
+                    .peer_address(php.peer_address)
+                    .noise(reply_noise)
+                    .build()?
+                    .to_encoded_bytes()?;
+                Ok(self.rpc.relay(
+                    request,
+                    reply.to_vec(),
+                    &Peer::from(SocketAddr::V4(first_relay)),
+                    socket,
+                ))
             }
             other => Err(Error::PeerHandshakeFailed(format!(
                 "a server can't answer a handshake in mode {other:?}"
@@ -2653,6 +2724,173 @@ mod test {
         Holepunch::decode(value)
             .expect("a holepunch value decodes")
             .0
+    }
+
+    fn handshake_in(value: &Option<Vec<u8>>) -> PeerHandshakePayload {
+        let value = value.as_ref().expect("a handshake message has a value");
+        PeerHandshakePayload::decode(value)
+            .expect("a handshake value decodes")
+            .0
+    }
+
+    /// `handshake` with its payload re-encoded as `mode`, naming `peer_address` and
+    /// `relay_address`, as a relay would forward it.
+    fn forwarded_as(
+        mut handshake: RequestMsgData,
+        mode: HandshakeSteps,
+        peer_address: SocketAddrV4,
+        relay_address: Option<SocketAddrV4>,
+    ) -> Result<RequestMsgData> {
+        let noise = handshake_in(&handshake.value).noise;
+        handshake.value = Some(
+            PeerHandshakePayloadBuilder::default()
+                .mode(mode)
+                .noise(noise)
+                .peer_address(Some(peer_address))
+                .relay_address(relay_address)
+                .build()?
+                .to_encoded_bytes()?
+                .to_vec(),
+        );
+        Ok(handshake)
+    }
+
+    /// A handshake another relay forwarded, for a server that announced through us, goes on to
+    /// that server's relay as FROM_SECOND_RELAY, naming the first relay to answer through.
+    #[tokio::test]
+    async fn a_relayed_handshake_is_passed_on_to_the_servers_relay() -> Result<()> {
+        let mut relay = relay().await?;
+        let (_first_relay_socket, first_relay) = stand_in().await?;
+        let (servers_relay_socket, servers_relay) = stand_in().await?;
+        let (_client_socket, client) = stand_in().await?;
+        let server_keypair = Keypair::default();
+        let target = generic_hash(&*server_keypair.public);
+        relay.peer_router.set(
+            IdBytes(target),
+            RouterEntry::new(SocketAddr::V4(servers_relay), vec![]),
+        );
+        let request = forwarded_as(
+            client_handshake(&relay, &server_keypair.public)?,
+            HandshakeSteps::FromRelay,
+            client,
+            None,
+        )?;
+
+        relay.on_peer_handshake(
+            &request,
+            &Peer::from(SocketAddr::V4(first_relay)),
+            SocketId::MAIN,
+        )?;
+
+        let Some(MsgData::Request(forwarded)) =
+            next_message(&mut relay, &servers_relay_socket).await
+        else {
+            panic!("the server's relay should receive the handshake as a request");
+        };
+        assert_eq!(
+            forwarded.tid, request.tid,
+            "the client's tid, so the answer finds it"
+        );
+        assert_eq!(forwarded.target, request.target);
+        let payload = handshake_in(&forwarded.value);
+        assert_eq!(payload.mode, HandshakeSteps::FromSecondRelay);
+        assert_eq!(payload.peer_address, Some(client));
+        assert_eq!(payload.relay_address, Some(first_relay));
+        assert_eq!(payload.noise, handshake_in(&request.value).noise);
+        Ok(())
+    }
+
+    /// With no server announced through us there is nowhere to pass it, and JS sends nothing.
+    #[tokio::test]
+    async fn a_relayed_handshake_for_an_unknown_key_is_dropped() -> Result<()> {
+        let mut relay = relay().await?;
+        let (first_relay_socket, first_relay) = stand_in().await?;
+        let (_client_socket, client) = stand_in().await?;
+        let request = forwarded_as(
+            client_handshake(&relay, &Keypair::default().public)?,
+            HandshakeSteps::FromRelay,
+            client,
+            None,
+        )?;
+
+        relay.on_peer_handshake(
+            &request,
+            &Peer::from(SocketAddr::V4(first_relay)),
+            SocketId::MAIN,
+        )?;
+
+        assert!(
+            next_message(&mut relay, &first_relay_socket)
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// A server answers a handshake that came through two relays through the first one, which
+    /// is the one the client is waiting on, not the second relay that delivered it.
+    #[tokio::test]
+    async fn a_second_relays_handshake_is_answered_through_the_first_relay() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (first_relay_socket, first_relay) = stand_in().await?;
+        let (second_relay_socket, second_relay) = stand_in().await?;
+        let (_client_socket, client) = stand_in().await?;
+        let request = forwarded_as(
+            client_handshake(&server, &keypair.public)?,
+            HandshakeSteps::FromSecondRelay,
+            client,
+            Some(first_relay),
+        )?;
+
+        server.on_peer_handshake(
+            &request,
+            &Peer::from(SocketAddr::V4(second_relay)),
+            SocketId::MAIN,
+        )?;
+
+        let Some(MsgData::Request(answer)) = next_message(&mut server, &first_relay_socket).await
+        else {
+            panic!("the first relay should receive the server's answer");
+        };
+        assert_eq!(answer.tid, request.tid);
+        let payload = handshake_in(&answer.value);
+        assert_eq!(payload.mode, HandshakeSteps::FromServer);
+        assert_eq!(payload.peer_address, Some(client));
+        assert!(
+            next_message(&mut server, &second_relay_socket)
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// One that names no first relay cannot be answered, so the server makes no connection.
+    #[tokio::test]
+    async fn a_second_relays_handshake_naming_no_relay_is_dropped() -> Result<()> {
+        let (mut server, keypair, _connections) = server().await?;
+        let (second_relay_socket, second_relay) = stand_in().await?;
+        let (_client_socket, client) = stand_in().await?;
+        let request = forwarded_as(
+            client_handshake(&server, &keypair.public)?,
+            HandshakeSteps::FromSecondRelay,
+            client,
+            None,
+        )?;
+
+        server.on_peer_handshake(
+            &request,
+            &Peer::from(SocketAddr::V4(second_relay)),
+            SocketId::MAIN,
+        )?;
+
+        assert!(server.answered_handshakes.is_empty());
+        assert!(server.pending_connections.is_empty());
+        assert!(
+            next_message(&mut server, &second_relay_socket)
+                .await
+                .is_none()
+        );
+        Ok(())
     }
 
     #[tokio::test]

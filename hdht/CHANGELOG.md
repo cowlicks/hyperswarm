@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only claim `Open` when it passed. A firewalled node stays ephemeral (claims no id), and checks
   again after 20 minutes, then every 60 while its address changes.
 - Relaying of `PEER_HOLEPUNCH` rounds between a client and a server, as JS's relays do.
+- Handshakes through two relays, as in JS: a relay passes a forwarded handshake on to the relay
+  the server announced through (`FROM_SECOND_RELAY`), and the server answers through the relay
+  the client reached first. Before, a node sent either mode panicked.
 - `Dht::connect_with_keypair` and `PeerHandshakeArgs::local_keypair`, so a server knows a client
   by the keypair it announces under instead of a fresh random key. hyperswarm uses these to
   keep one connection per peer pair.
