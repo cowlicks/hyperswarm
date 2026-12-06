@@ -87,9 +87,9 @@ const IP_AND_PORT_NUM_BYTES: usize = 6;
 /// The id of the node at `addr`.
 ///
 /// A node's identity is the hash of the address it is reachable on, so that a claimed id
-/// can be checked against where the message actually came from - see
-/// [`crate::cenc::validate_id`]. A node that does not know its own address yet has no id
-/// to claim, and stays ephemeral until it learns one.
+/// can be checked against where the message actually came from: a node only accepts a peer's
+/// id if it is the hash of the address the message arrived from. A node that does not know
+/// its own address yet has no id to claim, and stays ephemeral until it learns one.
 pub fn id_from_address(addr: std::net::SocketAddrV4) -> crate::IdBytes {
     let mut from_buff = vec![0; IP_AND_PORT_NUM_BYTES];
     addr.encode(&mut from_buff).expect("should always fit");

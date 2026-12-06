@@ -82,12 +82,12 @@ pub struct ClosestPeersIterConfig {
     /// If a successful result is not reported for a peer within this timeout
     /// window, the iterator considers the peer unresponsive and will not wait for
     /// the peer when evaluating the termination conditions, until and unless a
-    /// result is delivered. Defaults to [`Self::DEFAULT_PEER_TIMEOUT`].
+    /// result is delivered. Defaults to [ClosestPeersIterConfig::DEFAULT_PEER_TIMEOUT] seconds.
     pub peer_timeout: Duration,
 }
 
 impl ClosestPeersIterConfig {
-    const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 }
 
 impl Default for ClosestPeersIterConfig {

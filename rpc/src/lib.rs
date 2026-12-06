@@ -631,7 +631,7 @@ impl Rpc {
         RpcDhtRequestFuture::new(self.inner.clone(), tid, rx)
     }
     /// Forward `request` to `to` with a new `value`, as JS dht-rpc's `req.relay` does. Sent once
-    /// and never resent. See [`IoHandler::relay`](io::IoHandler::relay).
+    /// and never resent.
     ///
     /// `socket` is the socket to send from: normally the one the request arrived on.
     pub fn relay(
