@@ -1281,3 +1281,47 @@ async fn rsrsrsjs_second_relay_connection_flow() -> Result<()> {
     relays.abort();
     Ok(())
 }
+
+/// A Rust server announces to the 3 nodes closest to its key, as a JS server does, so exactly
+/// 3 nodes hold a route to it. Before, it announced to every closest reply its lookup found.
+#[tokio::test]
+async fn rs_server_announces_to_the_3_closest_nodes() -> Result<()> {
+    let mut tn = Testnet::new().await?;
+    let bs_addr = tn.get_node_i_address(1).await?;
+    let server = Dht::with_config(reachable_on_loopback(bs_addr)?).await?;
+    server.bootstrap().await?;
+    let server_keypair = Keypair::default();
+    let mut server_listener = server.listen(server_keypair.clone());
+    // The listener announces only while polled.
+    let server_task = tokio::spawn(async move { while server_listener.next().await.is_some() {} });
+
+    let count_routes = format!(
+        "
+{{
+    const target = Buffer.alloc(32);
+    require('sodium-universal').crypto_generichash(target, Buffer.from({:?}));
+    outputJson(testnet.nodes.filter(node => node._router.get(target)).length);
+}}
+",
+        server_keypair.public.to_vec()
+    );
+    // Wait for the first route, then give the rest of the announce cycle time to land.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let routes: usize = tn.repl.json_run(&count_routes).await?;
+            if routes > 0 {
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the server's announce should reach the testnet")
+    .map_err(|e| e.to_string())?;
+    wait!(1000);
+
+    let routes: usize = tn.repl.json_run(&count_routes).await?;
+    assert_eq!(routes, 3, "a server announces to the 3 closest nodes");
+    server_task.abort();
+    Ok(())
+}

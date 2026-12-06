@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   routing tables fill and lookups walk past the first node.
 - The DHT socket binds `0.0.0.0:0` by default instead of `127.0.0.1:0`, which could not reach
   any public bootstrap node or peer. Loopback tests should bind `127.0.0.1:0` explicitly.
+- A server announces to the 3 nodes closest to its key, as JS does, instead of to every closest
+  reply its lookup finds (about 20 on a large network). It unannounces from no more than those.
 - Requires `udx` 0.3 and `uint24le_framing` 0.2.1.
 - Clippy now lints the public API too (`avoid-breaking-exported-api = false` in `.clippy.toml`).
 

@@ -21,6 +21,10 @@ use crate::{
 const SLEEP_INTERVAL: Duration = Duration::from_secs(3);
 const SLEEPS_PER_CYCLE: usize = 100; // 100 * 3s = ~5 min
 const MIN_ACTIVE_RELAYS: usize = 3;
+/// How many of the closest nodes a server announces to: the best 3, as JS's announcer does
+/// (`pickBest` in `js/hyperdht/lib/announcer.js`). These become its relays, and so also bound
+/// how many nodes it later unannounces from.
+const ANNOUNCED_RELAYS: usize = 3;
 
 // ---------------------------------------------------------------------------
 // UnannounceOne: 2-step per-relay unannounce (FIND_PEER → UNANNOUNCE)
@@ -345,7 +349,8 @@ impl Announcer {
                         let relay_addresses: Vec<SocketAddr> =
                             self.server_relays[1].keys().copied().collect();
 
-                        for reply in query_result.closest_replies.iter() {
+                        // Closest first, so these are the best ones.
+                        for reply in query_result.closest_replies.iter().take(ANNOUNCED_RELAYS) {
                             let (Some(token), Some(responder_id)) =
                                 (reply.response.token, reply.response.id)
                             else {
