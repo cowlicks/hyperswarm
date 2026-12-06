@@ -33,8 +33,15 @@ mod peer_info;
 mod queue;
 mod retry;
 
+/// The README's examples, compiled as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub use config::SwarmConfig;
-pub use connection_set::{ConnectionInfo, ConnectionSet, keep_incoming_connection};
+pub use connection_set::{
+    ConnectionInfo, ConnectionSet, ORPHANED_SERVER_CONNECTION_AFTER, keep_incoming_connection,
+};
 pub use error::{Error, Result};
 pub use peer_discovery::PeerDiscovery;
 pub use peer_info::{ConnectionState, PeerInfo, PeerOrigin, Priority, TrustLevel};
