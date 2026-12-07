@@ -7,10 +7,3 @@ members = [
   "test_utils"
 ]
 resolver = "2"
-
-# `tapnat` (a dev-dependency: tests run DHT nodes on its simulated network) depends on udx by
-# path. Without this patch the workspace would resolve udx from crates.io, and the two copies'
-# `UdxSocket` would not be the same type. Publishing ignores it, and the published udx 0.3.1 is
-# the same code. Drop it if `tapnat` moves to the published udx.
-[patch.crates-io]
-udx = { path = "../async-udx" }

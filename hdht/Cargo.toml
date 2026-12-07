@@ -36,14 +36,13 @@ features = ["rt", "net", "sync", "time"]
 version = "2.2.0"
 
 [dependencies.udx]
-version = "0.3.0"
+version = "0.3.1"
 
 [dev-dependencies]
 async-process = "2.2.1"
 # `#[tokio::main]` in the README's example.
 tokio = { version = "1.41.0", features = ["macros"] }
-# Simulated NATs, for testing what a socket learns about the NAT it is behind.
-tapnat = { version = "0.1.0", path = "../../tapnat" }
+tapnat = { version = "0.1.0" }
 serde = "1.0.217"
 serde_json = "1.0.135"
 tempfile = "3.10.1"

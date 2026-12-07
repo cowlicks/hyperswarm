@@ -28,7 +28,6 @@ hypercore = { version = "0.17.0-alpha.2" }
 
 [dev-dependencies.hypercore_handshake]
 version = "0.7.0"
-#path = "../../handshake/"
 
 [dev-dependencies.hypercore-protocol]
 version = "0.8.0"
