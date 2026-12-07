@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+
+
+## [0.2.0] - 2026-12-07
+
+### Added
+
 - Holepunching, ported from JS (`holepuncher.js`, `connect.js`, `server.js`), so two peers
   behind NATs can connect, Rust to Rust and Rust to JS in both directions:
   - A node works out the kind of NAT it is behind (consistent or random) by pinging a few DHT
@@ -104,5 +116,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 <!-- next-url -->
-[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.1.1...HEAD
+[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.2.0...HEAD
+[0.2.0]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.1.1...hyperdht-v0.2.0
 [0.1.1]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.1.0...hyperdht-v0.1.1
