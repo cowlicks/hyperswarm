@@ -14,10 +14,6 @@
 	path = test_utils/js/noise-handshake
 	url = git@github.com:holepunchto/noise-handshake.git
 	branch = rust-changes
-[submodule "test_utils/js/udx-native"]
-	path = test_utils/js/udx-native
-	url = git@github.com:cowlicks/udx-native.git
-	branch = rust-changes
 [submodule "test_utils/js/hyperswarm"]
 	path = test_utils/js/hyperswarm
 	url = git@github.com:cowlicks/hyperswarmjs.git

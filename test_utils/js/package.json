@@ -7,14 +7,14 @@
     "t": "node index.js"
   },
   "dependencies": {
-    "udx-native": "file:./udx-native",
-    "noise-curve-ed": "^2.0.0",
     "dht-rpc": "file:./rpc",
     "hyperdht": "file:./hyperdht",
     "hyperswarm": "file:./hyperswarm",
+    "noise-curve-ed": "^2.0.0",
     "noise-handshake": "file:./noise-handshake",
     "random-access-file": "^4.0.7",
     "random-access-memory": "^6.2.1",
-    "sodium-native": "file:./sodium-native"
+    "sodium-native": "file:./sodium-native",
+    "udx-native": "1.19.1"
   }
 }
