@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+
+
+## [0.0.4] - 2026-12-07
+
+### Added
+
 - Sockets besides the main one, for holepunching, where each connection talks from a socket
   (and so a NAT mapping) of its own, as JS does with `opts.socket`:
   - `SocketId` names a socket; `SocketId::MAIN` is the node's own. Incoming requests and
@@ -146,6 +158,7 @@ Initial release
 ### Removed
 
 <!-- next-url -->
-[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.3...HEAD
+[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.4...HEAD
+[0.0.4]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.3...dht-rpc-v0.0.4
 [0.0.3]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.2...dht-rpc-v0.0.3
 [0.0.2]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.1.0...dht-rpc-v0.0.2
