@@ -741,7 +741,9 @@ target = [{target:?}], token = [{token:?}], value = [{value:?}]",
                 let (peer, _) = crate::cenc::Peer::decode(encoded)?;
                 peers.push(peer);
             }
-            Some(peers.to_encoded_bytes()?.to_vec())
+            // Bumps from announces are not stored yet, so there is never one to return.
+            let reply = crate::cenc::LookupReply { peers, bump: 0 };
+            Some(reply.to_encoded_bytes()?.to_vec())
         };
 
         self.rpc.respond(request, value, None, from_peer, socket)?;
@@ -1927,6 +1929,9 @@ impl Future for PeerHandshake {
 pub struct LookupResponse {
     pub response: Arc<InResponse>,
     pub peers: Vec<crate::cenc::Peer>,
+    /// The largest bump (a timestamp in ms that announcers may set, JS hyperdht 6.24 and later)
+    /// the replying node stored for the topic. 0 if none, or if the node predates bumps.
+    pub bump: u64,
 }
 
 impl LookupResponse {
@@ -1935,10 +1940,14 @@ impl LookupResponse {
         let Some(value) = &response.response.value else {
             return Ok(None);
         };
-        let (peers, _rest): (Vec<crate::cenc::Peer>, &[u8]) =
-            <Vec<crate::cenc::Peer> as CompactEncoding>::decode(value)?;
+        let (crate::cenc::LookupReply { peers, bump }, _rest) =
+            crate::cenc::LookupReply::decode(value)?;
         debug_assert!(_rest.is_empty());
-        Ok(Some(LookupResponse { response, peers }))
+        Ok(Some(LookupResponse {
+            response,
+            peers,
+            bump,
+        }))
     }
 }
 

@@ -269,6 +269,7 @@ pub fn sign_announce_or_unannounce(
         peer,
         refresh: None,
         signature: keypair.sign(&signable),
+        bump: 0,
     }
 }
 

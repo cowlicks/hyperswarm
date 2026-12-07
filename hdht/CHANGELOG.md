@@ -11,9 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The announce `bump` from JS hyperdht 6.24: a timestamp an announcer may set, which storing nodes keep the largest of per topic and return in LOOKUP replies. Encoded and decoded in announces and LOOKUP replies, and exposed as `LookupResponse::bump`. Rust nodes do not store bumps yet, so they reply with 0.
+
 ### Changed
 
+- A LOOKUP reply from a Rust node ends with a bump, as JS nodes' replies do.
+
 ### Fixed
+
+- Debug builds panicked (`assertion failed: _rest.is_empty()`) on the first LOOKUP reply from a current JS node, which on the public DHT is almost every lookup, because the reply's trailing bump was not decoded.
 
 ### Removed
 

@@ -93,24 +93,37 @@ pub struct AnnounceRequestValue {
     pub peer: Peer,
     pub refresh: Option<[u8; 32]>,
     pub signature: Signature2,
+    /// A timestamp (ms) the announcer chose, which the storing node keeps the largest of per
+    /// topic and returns in its LOOKUP replies. 0 means none, and is not encoded. JS hyperdht
+    /// added it in 6.24 (`910ca32`); it is not signed.
+    pub bump: u64,
 }
 
 impl CompactEncoding for AnnounceRequestValue {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
         Ok(
-            1 /* flags */ + self.peer.encoded_size()? + self.refresh.map(|_| 32).unwrap_or(0) + 64, /*signature*/
+            1 /* flags */ + self.peer.encoded_size()? + self.refresh.map(|_| 32).unwrap_or(0) + 64 /*signature*/
+                + ternary!(self.bump > 0, self.bump.encoded_size()?, 0),
         )
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let flags: u8 = (1 << 0) | self.refresh.map(|_| 1 << 1).unwrap_or(0) | (1 << 2);
+        let flags: u8 = (1 << 0)
+            | self.refresh.map(|_| 1 << 1).unwrap_or(0)
+            | (1 << 2)
+            | ternary!(self.bump > 0, 1 << 3, 0);
         let rest = write_array(&[flags], buffer)?;
         let rest = self.peer.encode(rest)?;
         let rest = match self.refresh {
             Some(x) => write_array(&x, rest)?,
             None => rest,
         };
-        write_array(&self.signature.0, rest)
+        let rest = write_array(&self.signature.0, rest)?;
+        if self.bump > 0 {
+            self.bump.encode(rest)
+        } else {
+            Ok(rest)
+        }
     }
 
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError>
@@ -140,14 +153,53 @@ impl CompactEncoding for AnnounceRequestValue {
                 "Announce signature required",
             ));
         };
+        let (bump, rest) = if flags & (1 << 3) > 0 {
+            u64::decode(rest)?
+        } else {
+            (0, rest)
+        };
         Ok((
             AnnounceRequestValue {
                 peer,
                 refresh,
                 signature: Signature2(signature),
+                bump,
             },
             rest,
         ))
+    }
+}
+
+/// The value of a LOOKUP reply: the peers announced on the topic, then the largest
+/// [`AnnounceRequestValue::bump`] the node has stored for it. JS hyperdht's `lookupRawReply`.
+/// Nodes from before JS hyperdht 6.24 send only the peers, which decodes as a bump of 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LookupReply {
+    pub peers: Vec<Peer>,
+    pub bump: u64,
+}
+
+impl CompactEncoding for LookupReply {
+    fn encoded_size(&self) -> Result<usize, EncodingError> {
+        Ok(self.peers.encoded_size()? + self.bump.encoded_size()?)
+    }
+
+    fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
+        let rest = self.peers.encode(buffer)?;
+        self.bump.encode(rest)
+    }
+
+    fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError>
+    where
+        Self: Sized,
+    {
+        let (peers, rest) = Vec::<Peer>::decode(buffer)?;
+        let (bump, rest) = if rest.is_empty() {
+            (0, rest)
+        } else {
+            u64::decode(rest)?
+        };
+        Ok((LookupReply { peers, bump }, rest))
     }
 }
 
@@ -1121,6 +1173,79 @@ mod test {
             .public_key
             .verify(&announce.signature, &signable)
             .unwrap();
+        Ok(())
+    }
+
+    /// Bytes from JS hyperdht 6.33 (`js/hyperdht/lib/messages.js`, which has `bump`; the
+    /// `test_utils` copy predates it), for one peer with public key `[7; 32]` and relay
+    /// `1.2.3.4:5678`, and a bump of 1765000000000:
+    /// `c.encode(m.lookupRawReply, { peers: [c.encode(m.peer, peer)], bump })` and
+    /// `c.encode(m.announce, { peer, refresh: null, signature: Buffer.alloc(64, 9), bump })`.
+    const JS_LOOKUP_REPLY_WITH_BUMP: &str = "01070707070707070707070707070707070707070707070707070707070707070701010203042e16ff00b232f29a010000";
+    const JS_ANNOUNCE_WITH_BUMP: &str = "0d070707070707070707070707070707070707070707070707070707070707070701010203042e1609090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909ff00b232f29a010000";
+    const JS_BUMP: u64 = 1_765_000_000_000;
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn bump_test_peer() -> Peer {
+        Peer {
+            public_key: [7; 32].into(),
+            relay_addresses: vec!["1.2.3.4:5678".parse().unwrap()],
+        }
+    }
+
+    #[test]
+    fn a_lookup_reply_with_a_bump_matches_js() -> Result<(), EncodingError> {
+        let reply = LookupReply {
+            peers: vec![bump_test_peer()],
+            bump: JS_BUMP,
+        };
+        let js = from_hex(JS_LOOKUP_REPLY_WITH_BUMP);
+        assert_eq!(reply.to_encoded_bytes()?.to_vec(), js);
+        let (decoded, rest) = LookupReply::decode(&js)?;
+        assert!(rest.is_empty());
+        assert_eq!(decoded, reply);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lookup_reply_from_before_bump_decodes_as_bump_zero() -> Result<(), EncodingError> {
+        let peers = vec![bump_test_peer()];
+        let old_format = peers.to_encoded_bytes()?;
+        let (decoded, rest) = LookupReply::decode(&old_format)?;
+        assert!(rest.is_empty());
+        assert_eq!(decoded, LookupReply { peers, bump: 0 });
+        Ok(())
+    }
+
+    #[test]
+    fn an_announce_with_a_bump_matches_js() -> Result<(), EncodingError> {
+        let announce = AnnounceRequestValue {
+            peer: bump_test_peer(),
+            refresh: None,
+            signature: Signature2([9; 64]),
+            bump: JS_BUMP,
+        };
+        let js = from_hex(JS_ANNOUNCE_WITH_BUMP);
+        assert_eq!(announce.to_encoded_bytes()?.to_vec(), js);
+        let (decoded, rest) = AnnounceRequestValue::decode(&js)?;
+        assert!(rest.is_empty());
+        assert_eq!(decoded.bump, JS_BUMP);
+        assert_eq!(decoded.peer, announce.peer);
+
+        // With no bump, the flag and the field are left out, as JS does.
+        let no_bump = AnnounceRequestValue {
+            bump: 0,
+            ..announce
+        };
+        let encoded = no_bump.to_encoded_bytes()?;
+        assert_eq!(encoded.len(), js.len() - 9);
+        assert_eq!(encoded[0] & (1 << 3), 0);
         Ok(())
     }
 }
