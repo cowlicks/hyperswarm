@@ -43,7 +43,7 @@ async-process = "2.2.1"
 # `#[tokio::main]` in the README's example.
 tokio = { version = "1.41.0", features = ["macros"] }
 # Simulated NATs, for testing what a socket learns about the NAT it is behind.
-tapnat = { path = "../../tapnat" }
+tapnat = { version = "0.1.0", path = "../../tapnat" }
 serde = "1.0.217"
 serde_json = "1.0.135"
 tempfile = "3.10.1"

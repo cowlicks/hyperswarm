@@ -38,7 +38,7 @@ features = ["rt", "net", "sync"]
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 # Simulated NATs, so tests can cover what a node does when its own address is not the
 # address the network reaches it on.
-tapnat = { path = "../../tapnat" }
+tapnat = { version = "0.1.0", path = "../../tapnat" }
 
 [dev-dependencies.tokio]
 version = "1.41.0"
