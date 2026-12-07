@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+
+
+## [0.2.0] - 2026-12-07
+
+### Added
+
 - `SwarmConfig::keypair`, so a swarm keeps its identity across restarts. Without it each start generated a new keypair, and announcements from the previous run pointed at a key nobody held until they expired.
 - Firewalled peers connect to each other by holepunching, through hyperdht.
 - `ConnectionInfo::{pending_client, connected, is_pending_client, is_closed, looks_orphaned}`, `ConnectionSet::{insert, closed}`, `keep_incoming_connection` (the tie-break between two connections to one peer) and `ORPHANED_SERVER_CONNECTION_AFTER`.
@@ -45,5 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 <!-- next-url -->
-[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.1.0...HEAD
+[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.2.0...HEAD
+[0.2.0]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.1.0...hyperswarm-v0.2.0
 [0.1.0]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.1.0...hyperswarm-v0.1.0
