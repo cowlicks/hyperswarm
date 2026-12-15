@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+### Fixed
+
+### Removed
+
+
+
+## [0.3.0] - 2026-12-15
+
+### Added
+
+### Changed
+
 - Dependencies bumped, including `rand` to 0.10 and `thiserror` to 2.
 - **Breaking:** connections implement `CipherTrait` from `hypercore_handshake` 0.8 (was 0.7), as hypercore 0.17.0-alpha.3 needs.
 
@@ -60,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 <!-- next-url -->
-[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.2.0...HEAD
+[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.3.0...HEAD
+[0.3.0]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.2.0...hyperswarm-v0.3.0
 [0.2.0]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.1.0...hyperswarm-v0.2.0
 [0.1.0]: https://github.com/cowlicks/hyperswarm/compare/hyperswarm-v0.1.0...hyperswarm-v0.1.0
