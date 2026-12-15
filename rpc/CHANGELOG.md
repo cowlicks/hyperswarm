@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dependencies bumped, including `rand` to 0.10, `arrayvec` to 0.7 and `thiserror` to 2.
+
 ### Fixed
 
 ### Removed

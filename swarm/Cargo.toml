@@ -14,16 +14,16 @@ categories = ["network-programming", "asynchronous"]
 [dependencies]
 hyperdht = { path = "../hdht", version = "0.2.0" }
 dht-rpc = { path = "../rpc", version = "0.0.4" }
-tokio = { version = "1.41.0", features = ["rt", "net", "sync"] }
-futures = "0.3.5"
-thiserror = "1.0.68"
-tracing = "0.1.41"
-rand = "0.7.3"
+tokio = { version = "1.54.2", features = ["rt", "net", "sync"] }
+futures = "0.3.34"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+rand = "0.10.5"
 
 [dev-dependencies]
 test_utils = { path = "../test_utils" }
-tokio = { version = "1.41.0", features = ["rt-multi-thread", "macros", "time"] }
-tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 hypercore = { version = "0.17.0-alpha.3" }
 
 [dev-dependencies.hypercore_handshake]

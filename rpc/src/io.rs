@@ -6,7 +6,6 @@ use futures::{
     Sink, Stream,
     task::{Context, Poll},
 };
-use rand::Rng;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -306,7 +305,7 @@ impl IoHandler {
             pending_flush: None,
             pending_recv: Default::default(),
             secrets: config.secrets,
-            tid: AtomicU16::new(rand::thread_rng().r#gen()),
+            tid: AtomicU16::new(rand::random()),
             stream_waker: Default::default(),
             request_timer: Delay::new(REQUEST_RESEND_INTERVAL),
             request_timer_deadline: None,
@@ -937,12 +936,10 @@ impl std::fmt::Display for IoHandlerEvent {
 
 /// return a Random String, 5 letters long containing only the letters a-zA-Z.
 pub fn random_name() -> String {
-    use rand::Rng;
     const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut rng = rand::thread_rng();
     (0..5)
         .map(|_| {
-            let idx = rng.gen_range(0, CHARSET.len());
+            let idx = rand::random_range(0..CHARSET.len());
             CHARSET[idx] as char
         })
         .collect()

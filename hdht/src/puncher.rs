@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, rngs::StdRng};
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, warn};
 
@@ -214,7 +214,7 @@ impl Puncher {
             timing,
             remote_addresses: Vec::new(),
             sending: None,
-            port_guesser: StdRng::from_entropy(),
+            port_guesser: rand::make_rng(),
             reached: None,
         }
     }
@@ -222,7 +222,7 @@ impl Puncher {
     /// Guess ports from a fixed sequence, so that a test replays.
     #[cfg(test)]
     pub fn seed_port_guesses(&mut self, seed: u64) {
-        self.port_guesser = StdRng::seed_from_u64(seed);
+        self.port_guesser = rand::SeedableRng::seed_from_u64(seed);
     }
 
     /// The socket this puncher sends from. Once an initiator has been reached, the socket
@@ -414,11 +414,9 @@ impl Puncher {
                     }
                 }
                 Strategy::RandomPorts { remote_host } => {
-                    let port: u16 = self
+                    let port = self
                         .port_guesser
-                        .gen_range(u32::from(LOWEST_GUESSED_PORT), 1 << 16)
-                        .try_into()
-                        .expect("below 1 << 16, so it fits");
+                        .random_range(LOWEST_GUESSED_PORT..=u16::MAX);
                     self.socket
                         .send_holepunch(SocketAddr::new(*remote_host, port), false);
                 }

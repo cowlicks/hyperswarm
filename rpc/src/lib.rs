@@ -63,11 +63,6 @@ use std::{
 use tracing::{debug, error, instrument, trace, warn};
 use wasm_timer::Instant;
 
-use rand::{
-    RngCore, SeedableRng,
-    rngs::{OsRng, StdRng},
-};
-
 use crate::{
     cenc::validate_id,
     kbucket::{
@@ -258,10 +253,7 @@ impl TryFrom<u8> for InternalCommand {
 }
 
 fn thirty_two_random_bytes() -> [u8; 32] {
-    let mut buff = [0; 32];
-    let mut rng = StdRng::from_rng(OsRng).unwrap();
-    rng.fill_bytes(&mut buff);
-    buff
+    rand::random()
 }
 
 pub(crate) type QueryAndTid = (Option<QueryId>, Tid);
@@ -2264,12 +2256,7 @@ impl Borrow<[u8]> for PeerId {
 /// Fill the slice with random bytes
 #[inline]
 pub fn fill_random_bytes(dest: &mut [u8]) {
-    use rand::{
-        RngCore, SeedableRng,
-        rngs::{OsRng, StdRng},
-    };
-    let mut rng = StdRng::from_rng(OsRng).unwrap();
-    rng.fill_bytes(dest)
+    rand::fill(dest)
 }
 
 fn socket_into_v4(addr: &SocketAddr) -> Result<&SocketAddrV4> {
