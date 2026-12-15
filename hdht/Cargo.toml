@@ -12,7 +12,7 @@ keywords = ["dat", "peer-to-peer", "networking"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-dht-rpc = { path = "../rpc", version = "0.0.4" }
+dht-rpc = { path = "../rpc", version = "0.0.5" }
 rand = "0.10.5"
 arrayvec = "0.7.9"
 futures = "0.3.34"

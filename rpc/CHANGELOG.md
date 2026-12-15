@@ -13,6 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+### Fixed
+
+### Removed
+
+
+
+## [0.0.5] - 2026-12-15
+
+### Added
+
+### Changed
+
 - Dependencies bumped, including `rand` to 0.10, `arrayvec` to 0.7 and `thiserror` to 2.
 
 ### Fixed
@@ -160,7 +172,8 @@ Initial release
 ### Removed
 
 <!-- next-url -->
-[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.4...HEAD
+[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.5...HEAD
+[0.0.5]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.4...dht-rpc-v0.0.5
 [0.0.4]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.3...dht-rpc-v0.0.4
 [0.0.3]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.0.2...dht-rpc-v0.0.3
 [0.0.2]: https://github.com/cowlicks/hyperswarm/compare/dht-rpc-v0.1.0...dht-rpc-v0.0.2

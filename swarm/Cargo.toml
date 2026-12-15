@@ -13,7 +13,7 @@ categories = ["network-programming", "asynchronous"]
 
 [dependencies]
 hyperdht = { path = "../hdht", version = "0.2.0" }
-dht-rpc = { path = "../rpc", version = "0.0.4" }
+dht-rpc = { path = "../rpc", version = "0.0.5" }
 tokio = { version = "1.54.2", features = ["rt", "net", "sync"] }
 futures = "0.3.34"
 thiserror = "2.0.21"
