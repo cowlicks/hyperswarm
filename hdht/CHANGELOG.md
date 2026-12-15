@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+
+
+## [0.3.0] - 2026-12-15
+
+### Added
+
 - The announce `bump` from JS hyperdht 6.24: a timestamp an announcer may set, which storing nodes keep the largest of per topic and return in LOOKUP replies. Encoded and decoded in announces and LOOKUP replies, and exposed as `LookupResponse::bump`. Rust nodes do not store bumps yet, so they reply with 0.
 
 ### Changed
@@ -124,6 +136,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 <!-- next-url -->
-[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.2.0...HEAD
+[Unreleased]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.3.0...HEAD
+[0.3.0]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.2.0...hyperdht-v0.3.0
 [0.2.0]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.1.1...hyperdht-v0.2.0
 [0.1.1]: https://github.com/cowlicks/hyperswarm/compare/hyperdht-v0.1.0...hyperdht-v0.1.1
