@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** connections implement `CipherTrait` from `hypercore_handshake` 0.8 (was 0.7), as hypercore 0.17.0-alpha.3 needs.
+
 ### Fixed
 
 ### Removed

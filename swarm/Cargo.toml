@@ -24,10 +24,10 @@ rand = "0.7.3"
 test_utils = { path = "../test_utils" }
 tokio = { version = "1.41.0", features = ["rt-multi-thread", "macros", "time"] }
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
-hypercore = { version = "0.17.0-alpha.2" }
+hypercore = { version = "0.17.0-alpha.3" }
 
 [dev-dependencies.hypercore_handshake]
-version = "0.7.0"
+version = "0.8.0"
 
 [dev-dependencies.hypercore-protocol]
-version = "0.8.0"
+version = "0.9.0"
